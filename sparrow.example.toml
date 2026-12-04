@@ -1,0 +1,34 @@
+# Sparrow example configuration.
+#
+# Copy this file to `sparrow.toml` and adjust it. `${ENV_VAR}` placeholders are
+# expanded from the process environment when the config is loaded; use
+# `$${VAR}` when you need a literal `${VAR}` in a value.
+
+# Address for the single proxy/admin port.
+listen = "127.0.0.1:8080"
+# Route used when the incoming model has no configured `<route>/` prefix.
+default_route = "deepseek"
+# Upstream request timeout in seconds.
+request_timeout_secs = 300
+
+[storage]
+# SQLite database holding hot trace metadata and zstd-compressed bodies.
+path = "sparrow.db"
+# Traces older than this many days are pruned automatically.
+retention_days = 15
+
+[upstream_proxy]
+url = "" # optional HTTP/HTTPS/SOCKS5 proxy URL
+no_proxy = ["127.0.0.1", "localhost"]
+
+[routes.local]
+base_url = "http://127.0.0.1:3000/v1"
+# api_key omitted -> forward incoming client Authorization / x-api-key header
+[routes.local.models]
+qwen3 = "qwen3-32b"
+
+[routes.deepseek]
+base_url = "https://api.deepseek.com/v1"
+api_key = "${DEEPSEEK_API_KEY}"
+[routes.deepseek.models]
+"deepseek-v4.1-flash" = "deepseek-flash"

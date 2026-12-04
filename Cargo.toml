@@ -1,0 +1,46 @@
+[package]
+name = "sparrow"
+version = "0.1.0"
+edition = "2021"
+description = "High-concurrency LLM gateway with hot/cold SQLite trace storage"
+license = "MIT"
+
+[lib]
+name = "sparrow"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sparrow"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+futures-util = "0.3"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "http2", "client", "server"] }
+reqwest = { version = "0.13", default-features = false, features = ["http2", "stream", "socks", "json", "rustls-no-provider"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "net", "io-util", "fs"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+toml = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+zstd = "0.14"
+
+[dev-dependencies]
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

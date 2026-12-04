@@ -1,0 +1,18 @@
+# Rust build artifacts
+/target
+
+# Local config & runtime database
+sparrow.toml
+sparrow.db
+sparrow.db-wal
+sparrow.db-shm
+*.db
+*.db-wal
+*.db-shm
+
+# Pi agent / swarm runtime state
+.pi/
+
+# Logs & OS files
+*.log
+.DS_Store

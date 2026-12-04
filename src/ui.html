@@ -1,0 +1,969 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sparrow · trace console</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f6f7f9;
+    --panel: #ffffff;
+    --panel-alt: #f0f2f5;
+    --text: #1b1f24;
+    --muted: #5b6572;
+    --border: #d7dce3;
+    --accent: #2563eb;
+    --accent-weak: #dbe7ff;
+    --danger: #b42318;
+    --danger-weak: #fde4e1;
+    --ok: #067647;
+    --ok-weak: #dcf5e7;
+    --warn: #974f0c;
+    --warn-weak: #fdf0d5;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+    --sans: system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    --radius: 8px;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #14171c;
+      --panel: #1c2027;
+      --panel-alt: #232830;
+      --text: #e6e9ee;
+      --muted: #a2acb9;
+      --border: #333a45;
+      --accent: #7aa2ff;
+      --accent-weak: #24314d;
+      --danger: #ff8f85;
+      --danger-weak: #44211f;
+      --ok: #6fdca4;
+      --ok-weak: #163325;
+      --warn: #f0b46a;
+      --warn-weak: #3a2a14;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 14px;
+    line-height: 1.45;
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+  }
+  h1, h2, h3, h4 { margin: 0; font-weight: 650; }
+  button, input, select { font: inherit; color: inherit; }
+  .topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 14px 20px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+  }
+  .brand { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+  .brand h1 { font-size: 19px; letter-spacing: 0.2px; }
+  .brand .sub { color: var(--muted); font-size: 13px; }
+  .status {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    border: 1px solid var(--border);
+    background: var(--panel-alt);
+    color: var(--muted);
+  }
+  .status::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+  .status-live { color: var(--ok); background: var(--ok-weak); border-color: transparent; }
+  .status-pending { color: var(--warn); background: var(--warn-weak); border-color: transparent; }
+  .status-error { color: var(--danger); background: var(--danger-weak); border-color: transparent; }
+  .stats {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+    gap: 1px;
+    background: var(--border);
+    border-bottom: 1px solid var(--border);
+  }
+  .stat { background: var(--panel); padding: 12px 20px; display: flex; flex-direction: column; gap: 4px; }
+  .stat-label { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; }
+  .stat-value { font-family: var(--mono); font-size: 16px; font-variant-numeric: tabular-nums; }
+  .stat.wide { grid-column: span 2; }
+  .outcomes { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-family: var(--mono);
+    background: var(--panel-alt);
+    border: 1px solid var(--border);
+  }
+  .toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: 10px;
+    padding: 12px 20px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    position: sticky;
+    top: 0;
+    z-index: 5;
+  }
+  .field { display: flex; flex-direction: column; gap: 4px; min-width: 130px; flex: 1 1 150px; }
+  .field > span { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; }
+  .field input, .field select {
+    width: 100%;
+    padding: 6px 8px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    min-width: 0;
+  }
+  .field input:focus, .field select:focus, .btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .actions { display: flex; flex-wrap: wrap; gap: 8px; }
+  .btn { padding: 7px 12px; border-radius: 6px; border: 1px solid var(--border); background: var(--panel-alt); cursor: pointer; white-space: nowrap; }
+  .btn:hover { border-color: var(--accent); color: var(--accent); }
+  .btn.danger { color: var(--danger); border-color: var(--danger); background: transparent; }
+  .btn.danger:hover { background: var(--danger-weak); color: var(--danger); }
+  .btn[aria-pressed="true"] { background: var(--accent-weak); border-color: var(--accent); color: var(--accent); }
+  .list-summary { color: var(--muted); font-size: 12px; flex: 1 0 100%; }
+  main { flex: 1 1 auto; padding: 0; overflow: hidden; }
+  .table-wrap { overflow: auto; max-height: calc(100vh - 220px); }
+  table { border-collapse: collapse; width: 100%; font-size: 13px; }
+  thead th {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    background: var(--panel-alt);
+    color: var(--muted);
+    text-align: left;
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border);
+    white-space: nowrap;
+  }
+  tbody td { padding: 7px 10px; border-bottom: 1px solid var(--border); white-space: nowrap; vertical-align: top; }
+  tbody tr { cursor: pointer; }
+  tbody tr:hover, tbody tr:focus-visible { background: var(--panel-alt); }
+  tbody tr:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+  tbody tr.is-new { animation: flash 1s ease-out; }
+  @keyframes flash { from { background: var(--accent-weak); } to { background: transparent; } }
+  .num { font-family: var(--mono); font-variant-numeric: tabular-nums; text-align: right; }
+  .mono { font-family: var(--mono); }
+  .muted { color: var(--muted); }
+  .truncate { max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
+  .badge {
+    display: inline-block;
+    padding: 1px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 650;
+    background: var(--panel-alt);
+    border: 1px solid var(--border);
+  }
+  .outcome-ok { color: var(--ok); background: var(--ok-weak); border-color: transparent; }
+  .outcome-upstream_error, .outcome-proxy_error { color: var(--danger); background: var(--danger-weak); border-color: transparent; }
+  .outcome-timeout, .outcome-cancelled { color: var(--warn); background: var(--warn-weak); border-color: transparent; }
+  .empty { padding: 28px 20px; color: var(--muted); text-align: center; }
+  .drawer[hidden] { display: none; }
+  .drawer { position: fixed; inset: 0; z-index: 20; }
+  .drawer-backdrop { position: absolute; inset: 0; background: rgba(0, 0, 0, 0.45); }
+  .drawer-panel {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: min(760px, 100vw);
+    background: var(--panel);
+    border-left: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    box-shadow: -12px 0 30px rgba(0, 0, 0, 0.2);
+  }
+  .drawer-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px 16px;
+    border-bottom: 1px solid var(--border);
+    background: var(--panel-alt);
+  }
+  .drawer-head h2 { font-size: 15px; }
+  .drawer-body { padding: 14px 16px 28px; overflow: auto; }
+  .meta-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 8px 14px;
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--panel-alt);
+    margin-bottom: 14px;
+  }
+  .meta-item { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+  .meta-item .k { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; }
+  .meta-item .v { font-family: var(--mono); font-size: 12px; word-break: break-word; }
+  .payload { margin-bottom: 14px; }
+  .payload-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 6px; }
+  .payload-head h3 { font-size: 13px; }
+  .payload-head .bytes { color: var(--muted); font-size: 12px; font-family: var(--mono); }
+  .payload-head .spacer { flex: 1 1 auto; }
+  .btn.small { padding: 3px 9px; font-size: 12px; }
+  pre.payload-text {
+    margin: 0;
+    padding: 10px 12px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    max-height: 320px;
+    overflow: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+    font-family: var(--mono);
+    font-size: 12px;
+  }
+  .notice { color: var(--muted); font-size: 12px; }
+  footer {
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding: 8px 20px;
+    color: var(--muted);
+    font-size: 12px;
+    border-top: 1px solid var(--border);
+    background: var(--panel);
+  }
+  @media (max-width: 720px) {
+  .stat.wide { grid-column: span 1; }
+  .table-wrap { max-height: none; }
+  .truncate { max-width: 120px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+  tbody tr.is-new { animation: none; }
+  }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <h1>Sparrow</h1>
+    <span class="sub">trace console</span>
+  </div>
+  <div class="conn" aria-live="polite">
+    <span id="conn-status" class="status status-pending">connecting</span>
+  </div>
+</header>
+
+<section class="stats" aria-label="Storage statistics">
+  <div class="stat">
+    <span class="stat-label">Traces stored</span>
+    <span class="stat-value" id="stats-total">–</span>
+  </div>
+  <div class="stat">
+    <span class="stat-label">Total cost</span>
+    <span class="stat-value" id="stats-cost">–</span>
+  </div>
+  <div class="stat">
+    <span class="stat-label">Uptime</span>
+    <span class="stat-value" id="stats-uptime">–</span>
+  </div>
+  <div class="stat">
+    <span class="stat-label">Version</span>
+    <span class="stat-value" id="stats-version">–</span>
+  </div>
+  <div class="stat wide">
+    <span class="stat-label">Outcomes</span>
+    <div class="outcomes" id="stats-outcomes"></div>
+  </div>
+</section>
+
+<section class="toolbar" aria-label="Filters and actions">
+  <label class="field">
+    <span>Route</span>
+    <input id="filter-route" type="text" placeholder="any route" autocomplete="off" spellcheck="false">
+  </label>
+  <label class="field">
+    <span>API type</span>
+    <select id="filter-api-type">
+      <option value="">any</option>
+      <option value="chat_completions">chat_completions</option>
+      <option value="responses">responses</option>
+      <option value="messages">messages</option>
+      <option value="systemone">systemone</option>
+      <option value="other">other</option>
+    </select>
+  </label>
+  <label class="field">
+    <span>Model</span>
+    <input id="filter-model" type="text" placeholder="any model" autocomplete="off" spellcheck="false">
+  </label>
+  <label class="field">
+    <span>Outcome</span>
+    <select id="filter-outcome">
+      <option value="">any</option>
+      <option value="ok">ok</option>
+      <option value="upstream_error">upstream_error</option>
+      <option value="timeout">timeout</option>
+      <option value="cancelled">cancelled</option>
+      <option value="proxy_error">proxy_error</option>
+    </select>
+  </label>
+  <div class="actions">
+    <button id="filter-clear" class="btn" type="button">Clear filters</button>
+    <button id="refresh-btn" class="btn" type="button">Refresh</button>
+    <button id="pause-toggle" class="btn" type="button" aria-pressed="false">Pause live</button>
+    <button id="delete-all" class="btn danger" type="button">Delete all</button>
+  </div>
+  <div class="list-summary" id="list-summary">Loading traces…</div>
+</section>
+
+<main>
+  <div class="table-wrap">
+    <table id="trace-table" aria-label="Trace list">
+      <thead>
+        <tr>
+          <th scope="col">Time</th>
+          <th scope="col">Route</th>
+          <th scope="col">API type</th>
+          <th scope="col">Model</th>
+          <th scope="col">Status</th>
+          <th scope="col">Outcome</th>
+          <th scope="col">Stream</th>
+          <th scope="col" class="num">Duration</th>
+          <th scope="col" class="num">TTFB</th>
+          <th scope="col" class="num">Tokens</th>
+          <th scope="col" class="num">TPS</th>
+          <th scope="col" class="num">Cost</th>
+          <th scope="col">Error</th>
+        </tr>
+      </thead>
+      <tbody id="trace-table-body">
+        <tr><td class="empty" colspan="13">Loading traces…</td></tr>
+      </tbody>
+    </table>
+  </div>
+</main>
+
+<div id="detail-drawer" class="drawer" hidden>
+  <div class="drawer-backdrop" id="detail-backdrop"></div>
+  <aside class="drawer-panel" role="dialog" aria-modal="true" aria-labelledby="detail-title">
+    <header class="drawer-head">
+      <h2 id="detail-title">Trace detail</h2>
+      <button id="detail-close" class="btn" type="button">Close (Esc)</button>
+    </header>
+    <div id="detail-body" class="drawer-body">
+      <p class="notice">Loading trace…</p>
+    </div>
+  </aside>
+</div>
+
+<footer>
+  <span>Esc closes the detail drawer · / focuses the route filter · live feed reconnects automatically.</span>
+  <span id="action-status" class="notice" aria-live="polite"></span>
+</footer>
+
+<script>
+(function () {
+  "use strict";
+
+  var MAX_ROWS = 500;
+  var STATS_REFRESH_MS = 5000;
+
+  var state = {
+    traces: new Map(),
+    total: 0,
+    paused: false,
+    stream: null,
+    detailId: null,
+    detailToken: 0,
+    statsTimer: null,
+    reloadToken: 0
+  };
+
+  function byId(id) {
+    return document.getElementById(id);
+  }
+
+  function el(tag, className, text) {
+    var node = document.createElement(tag);
+    if (className) { node.className = className; }
+    if (text !== undefined && text !== null) { node.textContent = String(text); }
+    return node;
+  }
+
+  function setStatus(text, kind) {
+    var node = byId("conn-status");
+    if (!node) { return; }
+    node.textContent = text;
+    node.className = "status status-" + kind;
+  }
+
+  function setActionStatus(text) {
+    var node = byId("action-status");
+    if (node) { node.textContent = text || ""; }
+  }
+
+  function fmtInt(value) {
+    if (value === null || value === undefined) { return "–"; }
+    return Number(value).toLocaleString();
+  }
+
+  function fmtCost(value) {
+    if (value === null || value === undefined) { return "–"; }
+    var n = Number(value);
+    if (!isFinite(n)) { return "–"; }
+    if (n === 0) { return "0"; }
+    if (Math.abs(n) < 0.0001) { return n.toExponential(3); }
+    return n.toFixed(6);
+  }
+
+  function fmtDuration(value) {
+    if (value === null || value === undefined) { return "–"; }
+    var n = Number(value);
+    if (!isFinite(n)) { return "–"; }
+    if (n >= 1000) { return (n / 1000).toFixed(2) + " s"; }
+    return n.toFixed(1) + " ms";
+  }
+
+  function fmtTps(value) {
+    if (value === null || value === undefined) { return "–"; }
+    var n = Number(value);
+    if (!isFinite(n)) { return "–"; }
+    return n.toFixed(2);
+  }
+
+  function fmtUptime(seconds) {
+    if (seconds === null || seconds === undefined) { return "–"; }
+    var s = Math.max(0, Math.floor(Number(seconds)));
+    var d = Math.floor(s / 86400);
+    var h = Math.floor((s % 86400) / 3600);
+    var m = Math.floor((s % 3600) / 60);
+    var sec = s % 60;
+    if (d > 0) { return d + "d " + h + "h " + m + "m"; }
+    if (h > 0) { return h + "h " + m + "m " + sec + "s"; }
+    if (m > 0) { return m + "m " + sec + "s"; }
+    return sec + "s";
+  }
+
+  function fmtTime(ms) {
+    if (!ms) { return "–"; }
+    try {
+      return new Date(ms).toLocaleString();
+    } catch (err) {
+      return String(ms);
+    }
+  }
+
+  function isoTime(ms) {
+    if (!ms) { return ""; }
+    try {
+      return new Date(ms).toISOString();
+    } catch (err) {
+      return "";
+    }
+  }
+
+  function currentFilters() {
+    return {
+      route_name: byId("filter-route").value.trim(),
+      api_type: byId("filter-api-type").value,
+      model: byId("filter-model").value.trim(),
+      outcome: byId("filter-outcome").value
+    };
+  }
+
+  function matchesFilters(trace) {
+    var f = currentFilters();
+    if (f.route_name && trace.route_name !== f.route_name) { return false; }
+    if (f.api_type && trace.api_type !== f.api_type) { return false; }
+    if (f.model && trace.model !== f.model) { return false; }
+    if (f.outcome && trace.outcome !== f.outcome) { return false; }
+    return true;
+  }
+
+  function sortedTraces() {
+    var list = Array.from(state.traces.values());
+    list.sort(function (a, b) {
+      if (b.created_at !== a.created_at) { return b.created_at - a.created_at; }
+      return a.id < b.id ? 1 : (a.id > b.id ? -1 : 0);
+    });
+    return list;
+  }
+
+  function trimTraces() {
+    if (state.traces.size <= MAX_ROWS) { return; }
+    var sorted = sortedTraces();
+    for (var i = MAX_ROWS; i < sorted.length; i += 1) {
+      state.traces.delete(sorted[i].id);
+    }
+  }
+
+  function cell(text, className) {
+    var td = el("td", className || "", text === null || text === undefined ? "" : text);
+    return td;
+  }
+
+  function buildRow(trace, isNew) {
+    var tr = el("tr", isNew ? "is-new" : "");
+    tr.dataset.id = trace.id;
+    tr.tabIndex = 0;
+
+    var time = cell(fmtTime(trace.created_at), "mono");
+    time.title = isoTime(trace.created_at);
+    tr.appendChild(time);
+
+    tr.appendChild(cell(trace.route_name || "–", "truncate"));
+    tr.appendChild(cell(trace.api_type || "–", "mono"));
+    var model = cell(trace.model || "–", "truncate");
+    model.title = trace.model || "";
+    tr.appendChild(model);
+    tr.appendChild(cell(trace.status_code === null || trace.status_code === undefined ? "–" : trace.status_code, "num"));
+
+    var outcomeCell = el("td");
+    var badge = el("span", "badge outcome-" + (trace.outcome || "other"), trace.outcome || "–");
+    outcomeCell.appendChild(badge);
+    tr.appendChild(outcomeCell);
+
+    tr.appendChild(cell(trace.is_stream ? "yes" : "no", "mono"));
+    tr.appendChild(cell(fmtDuration(trace.duration_ms), "num"));
+    tr.appendChild(cell(fmtDuration(trace.ttfb_ms), "num"));
+    var tokens = cell(fmtInt(trace.total_tokens), "num");
+    tokens.title = "prompt " + fmtInt(trace.prompt_tokens) + " / completion " + fmtInt(trace.completion_tokens);
+    tr.appendChild(tokens);
+    tr.appendChild(cell(fmtTps(trace.throughput_tps), "num"));
+    tr.appendChild(cell(fmtCost(trace.cost), "num"));
+
+    var error = cell(trace.error || "", "truncate");
+    if (trace.error) { error.title = trace.error; }
+    tr.appendChild(error);
+
+    tr.addEventListener("click", function () {
+      openDetail(trace.id);
+    });
+    tr.addEventListener("keydown", function (event) {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        openDetail(trace.id);
+      }
+    });
+    return tr;
+  }
+
+  function renderTable() {
+    var tbody = byId("trace-table-body");
+    var list = sortedTraces().filter(matchesFilters);
+    tbody.replaceChildren();
+
+    if (list.length === 0) {
+      var emptyRow = el("tr");
+      var emptyCell = el("td", "empty", state.total === 0 ? "No traces stored yet." : "No traces match the current filters.");
+      emptyCell.colSpan = 13;
+      emptyRow.appendChild(emptyCell);
+      tbody.appendChild(emptyRow);
+    } else {
+      var fragment = document.createDocumentFragment();
+      for (var i = 0; i < list.length; i += 1) {
+        fragment.appendChild(buildRow(list[i], false));
+      }
+      tbody.appendChild(fragment);
+    }
+
+    byId("list-summary").textContent =
+      "Showing " + list.length + " of " + fmtInt(state.total) + " matching traces (live buffer " + state.traces.size + ").";
+  }
+
+  function upsert(trace, isNew) {
+    if (!trace || !trace.id) { return; }
+    if (!matchesFilters(trace)) { return; }
+    var previous = state.traces.get(trace.id);
+    var changed = !previous || JSON.stringify(previous) !== JSON.stringify(trace);
+    if (!changed) { return; }
+    state.traces.set(trace.id, trace);
+    trimTraces();
+    renderTable();
+    if (isNew) {
+      setActionStatus("New trace: " + (trace.route_name || "") + " " + (trace.model || ""));
+      window.setTimeout(function () { setActionStatus(""); }, 2500);
+    }
+  }
+
+  function reloadTraces() {
+    var token = ++state.reloadToken;
+    var params = new URLSearchParams();
+    var f = currentFilters();
+    if (f.route_name) { params.set("route_name", f.route_name); }
+    if (f.api_type) { params.set("api_type", f.api_type); }
+    if (f.model) { params.set("model", f.model); }
+    if (f.outcome) { params.set("outcome", f.outcome); }
+    params.set("limit", String(MAX_ROWS));
+    params.set("offset", "0");
+
+    fetch("/_api/traces?" + params.toString(), { headers: { accept: "application/json" } })
+      .then(function (response) {
+        return response.json().then(function (body) {
+          return { ok: response.ok, status: response.status, body: body };
+        }).catch(function () {
+          return { ok: false, status: response.status, body: null };
+        });
+      })
+      .then(function (result) {
+        if (token !== state.reloadToken) { return; }
+        if (!result.ok || !result.body) {
+          setActionStatus("Failed to load traces" + (result.body && result.body.error ? ": " + result.body.error.message : "."));
+          return;
+        }
+        state.traces = new Map();
+        (result.body.traces || []).forEach(function (trace) {
+          state.traces.set(trace.id, trace);
+        });
+        state.total = result.body.total || 0;
+        renderTable();
+      })
+      .catch(function (err) {
+        if (token !== state.reloadToken) { return; }
+        setActionStatus("Failed to load traces: " + String(err));
+      });
+  }
+
+  function renderStats(stats) {
+    byId("stats-total").textContent = fmtInt(stats.total_traces);
+    byId("stats-cost").textContent = fmtCost(stats.total_cost);
+    byId("stats-uptime").textContent = fmtUptime(stats.uptime_secs);
+    byId("stats-version").textContent = stats.version || "–";
+
+    var container = byId("stats-outcomes");
+    container.replaceChildren();
+    var outcomes = stats.outcomes || {};
+    Object.keys(outcomes).forEach(function (name) {
+      var chip = el("span", "chip");
+      chip.appendChild(el("span", "badge outcome-" + name, name));
+      chip.appendChild(el("span", "", fmtInt(outcomes[name])));
+      container.appendChild(chip);
+    });
+  }
+
+  function loadStats() {
+    fetch("/_api/stats", { headers: { accept: "application/json" } })
+      .then(function (response) {
+        return response.json().then(function (body) {
+          return { ok: response.ok, body: body };
+        });
+      })
+      .then(function (result) {
+        if (result.ok && result.body) {
+          renderStats(result.body);
+        }
+      })
+      .catch(function () {
+        /* Stats bar keeps its previous values; the connection pill shows health. */
+      });
+  }
+
+  function connectStream() {
+    if (state.paused) { return; }
+    if (state.stream) {
+      state.stream.close();
+      state.stream = null;
+    }
+    var source = new EventSource("/_api/traces/stream");
+    state.stream = source;
+    setStatus("connecting", "pending");
+
+    source.addEventListener("open", function () {
+      setStatus("live", "live");
+      reloadTraces();
+      loadStats();
+    });
+
+    source.addEventListener("error", function () {
+      setStatus("reconnecting", "error");
+    });
+
+    source.addEventListener("trace", function (event) {
+      var payload;
+      try {
+        payload = JSON.parse(event.data);
+      } catch (err) {
+        return;
+      }
+      if (!payload || !payload.trace) { return; }
+      var isStarted = payload.kind === "started";
+      upsert(payload.trace, isStarted);
+      if (payload.kind === "completed") {
+        loadStats();
+      }
+    });
+  }
+
+  function disconnectStream() {
+    if (state.stream) {
+      state.stream.close();
+      state.stream = null;
+    }
+  }
+
+  function setPaused(paused) {
+    state.paused = paused;
+    var toggle = byId("pause-toggle");
+    toggle.setAttribute("aria-pressed", paused ? "true" : "false");
+    toggle.textContent = paused ? "Resume live" : "Pause live";
+    if (paused) {
+      disconnectStream();
+      setStatus("paused", "pending");
+    } else {
+      connectStream();
+    }
+  }
+
+  function payloadSection(title, payload, isHeaders) {
+    var section = el("section", "payload");
+    var head = el("div", "payload-head");
+    head.appendChild(el("h3", "", title));
+
+    var bytes = payload && typeof payload.bytes === "number" ? payload.bytes : 0;
+    head.appendChild(el("span", "bytes", fmtInt(bytes) + " bytes"));
+
+    var text = payload && typeof payload.text === "string" ? payload.text : null;
+    if (payload && payload.base64) {
+      head.appendChild(el("span", "notice", "text is lossy for binary data · exact bytes available as base64"));
+    }
+
+    var spacer = el("span", "spacer");
+    head.appendChild(spacer);
+
+    if (text !== null) {
+      var copy = el("button", "btn small", "Copy text");
+      copy.type = "button";
+      copy.addEventListener("click", function () {
+        copyText(text, copy);
+      });
+      head.appendChild(copy);
+    }
+
+    section.appendChild(head);
+    var pre = el("pre", "payload-text");
+    if (payload === null || payload === undefined) {
+      pre.textContent = "(not recorded)";
+    } else if (text === null) {
+      pre.textContent = "(binary payload, bytes not shown)";
+    } else if (text.length === 0) {
+      pre.textContent = "(empty)";
+    } else {
+      pre.textContent = text;
+    }
+    if (isHeaders) {
+      pre.classList.add("mono");
+    }
+    section.appendChild(pre);
+    return section;
+  }
+
+  function metaItem(label, value, mono) {
+    var item = el("div", "meta-item");
+    item.appendChild(el("span", "k", label));
+    item.appendChild(el("span", "v" + (mono === false ? " sans" : ""), value === null || value === undefined || value === "" ? "–" : String(value)));
+    return item;
+  }
+
+  function renderDetail(detail) {
+    var summary = detail.summary || {};
+    var body = byId("detail-body");
+    body.replaceChildren();
+
+    var meta = el("div", "meta-grid");
+    meta.appendChild(metaItem("Trace id", summary.id));
+    meta.appendChild(metaItem("Created", fmtTime(summary.created_at)));
+    meta.appendChild(metaItem("Route", summary.route_name));
+    meta.appendChild(metaItem("API type", summary.api_type));
+    meta.appendChild(metaItem("Model", summary.model));
+    meta.appendChild(metaItem("Path", summary.path));
+    meta.appendChild(metaItem("Outcome", summary.outcome));
+    meta.appendChild(metaItem("Status", summary.status_code === null || summary.status_code === undefined ? "–" : summary.status_code));
+    meta.appendChild(metaItem("Stream", summary.is_stream ? "yes" : "no"));
+    meta.appendChild(metaItem("Duration", fmtDuration(summary.duration_ms)));
+    meta.appendChild(metaItem("TTFB", fmtDuration(summary.ttfb_ms)));
+    meta.appendChild(metaItem("Tokens", fmtInt(summary.total_tokens) + " (" + fmtInt(summary.prompt_tokens) + " / " + fmtInt(summary.completion_tokens) + ")"));
+    meta.appendChild(metaItem("Throughput", fmtTps(summary.throughput_tps) + " tok/s"));
+    meta.appendChild(metaItem("Cost", fmtCost(summary.cost)));
+    meta.appendChild(metaItem("Error", summary.error || "–", false));
+    body.appendChild(meta);
+
+    body.appendChild(payloadSection("Request headers", detail.request_headers, true));
+    body.appendChild(payloadSection("Response headers", detail.response_headers, true));
+    body.appendChild(payloadSection("Request body", detail.request_body, false));
+    body.appendChild(payloadSection("Response body", detail.response_body, false));
+  }
+
+  function openDetail(id) {
+    var drawer = byId("detail-drawer");
+    var title = byId("detail-title");
+    var body = byId("detail-body");
+    var token = ++state.detailToken;
+    state.detailId = id;
+    drawer.hidden = false;
+    title.textContent = "Trace " + id;
+    body.replaceChildren(el("p", "notice", "Loading trace…"));
+
+    fetch("/_api/traces/" + encodeURIComponent(id), { headers: { accept: "application/json" } })
+      .then(function (response) {
+        return response.json().then(function (payload) {
+          return { ok: response.ok, status: response.status, payload: payload };
+        }).catch(function () {
+          return { ok: false, status: response.status, payload: null };
+        });
+      })
+      .then(function (result) {
+        if (token !== state.detailToken) { return; }
+        if (!result.ok || !result.payload) {
+          var message = result.payload && result.payload.error ? result.payload.error.message : "HTTP " + result.status;
+          body.replaceChildren(el("p", "notice", "Failed to load trace: " + message));
+          return;
+        }
+        renderDetail(result.payload);
+      })
+      .catch(function (err) {
+        if (token !== state.detailToken) { return; }
+        body.replaceChildren(el("p", "notice", "Failed to load trace: " + String(err)));
+      });
+  }
+
+  function closeDetail() {
+    state.detailId = null;
+    state.detailToken += 1;
+    byId("detail-drawer").hidden = true;
+    byId("detail-body").replaceChildren();
+  }
+
+  function copyText(text, button) {
+    function done(ok) {
+      if (button) {
+        var original = button.textContent;
+        button.textContent = ok ? "Copied" : "Copy failed";
+        window.setTimeout(function () { button.textContent = original; }, 1200);
+      }
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function () { done(true); }, function () { fallbackCopy(text, done); });
+    } else {
+      fallbackCopy(text, done);
+    }
+  }
+
+  function fallbackCopy(text, done) {
+    var area = document.createElement("textarea");
+    area.value = text;
+    area.setAttribute("readonly", "");
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    document.body.appendChild(area);
+    area.select();
+    var ok = false;
+    try {
+      ok = document.execCommand("copy");
+    } catch (err) {
+      ok = false;
+    }
+    document.body.removeChild(area);
+    done(ok);
+  }
+
+  function clearFilters() {
+    byId("filter-route").value = "";
+    byId("filter-api-type").value = "";
+    byId("filter-model").value = "";
+    byId("filter-outcome").value = "";
+    reloadTraces();
+  }
+
+  function deleteAll() {
+    var ok = window.confirm("Delete all stored traces? This cannot be undone.");
+    if (!ok) { return; }
+    fetch("/_api/traces", { method: "DELETE", headers: { accept: "application/json" } })
+      .then(function (response) {
+        return response.json().then(function (payload) {
+          return { ok: response.ok, payload: payload };
+        });
+      })
+      .then(function (result) {
+        if (!result.ok || !result.payload) {
+          setActionStatus("Delete failed.");
+          return;
+        }
+        state.traces = new Map();
+        state.total = 0;
+        closeDetail();
+        renderTable();
+        loadStats();
+        setActionStatus("Deleted " + fmtInt(result.payload.deleted) + " trace(s).");
+        window.setTimeout(function () { setActionStatus(""); }, 4000);
+      })
+      .catch(function (err) {
+        setActionStatus("Delete failed: " + String(err));
+      });
+  }
+
+  function wireEvents() {
+    byId("filter-route").addEventListener("input", reloadTraces);
+    byId("filter-model").addEventListener("input", reloadTraces);
+    byId("filter-api-type").addEventListener("change", reloadTraces);
+    byId("filter-outcome").addEventListener("change", reloadTraces);
+    byId("filter-clear").addEventListener("click", clearFilters);
+    byId("refresh-btn").addEventListener("click", function () {
+      reloadTraces();
+      loadStats();
+    });
+    byId("pause-toggle").addEventListener("click", function () {
+      setPaused(!state.paused);
+    });
+    byId("delete-all").addEventListener("click", deleteAll);
+    byId("detail-close").addEventListener("click", closeDetail);
+    byId("detail-backdrop").addEventListener("click", closeDetail);
+
+    document.addEventListener("keydown", function (event) {
+      if (event.key === "Escape" && !byId("detail-drawer").hidden) {
+        closeDetail();
+        return;
+      }
+      if (event.key === "/" && document.activeElement !== byId("filter-route")) {
+        var tag = document.activeElement && document.activeElement.tagName;
+        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") { return; }
+        event.preventDefault();
+        byId("filter-route").focus();
+      }
+    });
+
+    window.addEventListener("beforeunload", disconnectStream);
+  }
+
+  function init() {
+    wireEvents();
+    reloadTraces();
+    loadStats();
+    connectStream();
+    state.statsTimer = window.setInterval(loadStats, STATS_REFRESH_MS);
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", init);
+  } else {
+    init();
+  }
+})();
+</script>
+</body>
+</html>
