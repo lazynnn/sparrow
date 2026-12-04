@@ -1,9 +1,7 @@
-//! Upstream HTTP client, request/response header filtering, model rewriting and
-//! the `/v1/models` payload.
+//! Upstream client, header filtering, model rewriting and `/v1/models`.
 //!
-//! Everything here is deliberately streaming-agnostic: the proxy forwards raw
-//! bytes, so this module only decides *where* requests go, *which* headers are
-//! legal to forward, and *what* the `"model"` field should look like.
+//! The proxy forwards raw bytes; this module only picks the destination, filters
+//! illegal headers and decides whether `"model"` needs rewriting.
 
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -39,30 +37,22 @@ pub enum UpstreamError {
     Json(#[from] serde_json::Error),
 }
 
-/// Installs the process-wide rustls crypto provider (`ring`) exactly once.
+/// Installs the process-wide rustls `ring` provider exactly once.
 ///
-/// `reqwest` is built with `rustls-no-provider`, so it will panic when a client
-/// is constructed unless a provider has been installed. `CryptoProvider::install_default`
-/// is deprecated on newer rustls releases in favour of provider plumbing at the
-/// TLS config level; installing it here is still the supported way to make
-/// `reqwest`'s internally built configs work, hence the narrowly scoped
-/// `#[allow(deprecated)]`.
+/// `reqwest` is built with `rustls-no-provider` and panics without a provider;
+/// an error here just means one was already installed. The scoped
+/// `#[allow(deprecated)]` covers `install_default`, deprecated on newer rustls.
 pub fn install_crypto_provider() {
     #[allow(deprecated)]
     {
-        // `Err` just means another provider (or this one) is already installed.
         let _ = rustls::crypto::ring::default_provider().install_default();
     }
 }
 
-/// Cached HTTP clients: one direct, one proxied.
+/// Cached direct/proxied HTTP clients.
 ///
-/// The clients deliberately carry **no total request deadline**: `reqwest`'s
-/// client-wide `.timeout(..)` would also cap response body / SSE stream reads,
-/// truncating long-lived streams and turning body-phase stalls into generic
-/// client errors. Phase-level deadlines (headers phase and per-chunk idle)
-/// belong to the proxy, which can map them to `504`/`timeout`. Only connection
-/// establishment is bounded here.
+/// No client-wide total deadline is installed: it would also cap body and SSE
+/// reads. The proxy owns phase deadlines; only connection setup is bounded.
 #[derive(Debug, Clone)]
 pub struct UpstreamClient {
     direct: reqwest::Client,
@@ -94,11 +84,8 @@ impl UpstreamClient {
         })
     }
 
-    /// Configured upstream request timeout.
-    ///
-    /// This is the deadline budget the proxy applies at phase level (headers
-    /// phase and per-chunk idle); it is not installed as a client-wide total
-    /// timeout, so a healthy long stream is never cut off by it.
+    /// Configured request timeout; the proxy applies it at phase level, not as a
+    /// client-wide deadline.
     pub fn timeout(&self) -> Duration {
         self.timeout
     }
@@ -127,22 +114,15 @@ impl UpstreamClient {
     }
 }
 
-/// Connect-level deadline derived from the configured request timeout.
-///
-/// Clamped to `1s..=10s`: connecting should be quick, but tiny request
-/// timeouts must not produce an unusably small handshake budget. Response
-/// bodies/streams are intentionally not bounded here — see [`UpstreamClient`].
+/// Connect deadline derived from the request timeout, clamped to 1–10s.
 fn connect_timeout(request_timeout: Duration) -> Duration {
     request_timeout
         .min(Duration::from_secs(10))
         .max(Duration::from_secs(1))
 }
 
-/// Builds one client; `proxy = None` disables environment proxies entirely.
-///
-/// Only a connect timeout is installed. A client-wide total timeout would also
-/// cover body/stream reads, which the proxy must own so it can distinguish
-/// headers-phase timeouts, idle-stream stalls and long healthy SSE streams.
+/// Builds one client. `proxy = None` installs only a connect timeout and
+/// disables environment proxies, since per-host proxy selection is ours.
 fn build_http_client(
     request_timeout: Duration,
     proxy: Option<&str>,
@@ -156,8 +136,6 @@ fn build_http_client(
                 .map_err(|err| UpstreamError::InvalidProxyUrl(format!("{raw}: {err}")))?;
             builder = builder.proxy(proxy);
         }
-        // We do our own per-host proxy selection; environment proxies would
-        // silently defeat that.
         None => builder = builder.no_proxy(),
     }
 
@@ -189,18 +167,9 @@ fn validate_proxy_url(raw: &str) -> Result<(), UpstreamError> {
     Ok(())
 }
 
-/// Returns true when `host` matches any entry of a NO_PROXY-style list.
-///
-/// Matching is case-insensitive and one list entry may itself be a
-/// comma-separated list. Supported forms:
-///
-/// * `*` — matches everything.
-/// * `example.com` — exact host match.
-/// * `.example.com` — `example.com` and any subdomain.
-/// * `*.example.com` — suffix match (`example.com` and subdomains).
-/// * `example.com:8080` / `[::1]:8080` — host part is compared (the caller
-///   only passes a bare host).
-/// * IP literals — exact match.
+/// Matches `host` against NO_PROXY-style entries: `*`, exact hosts,
+/// leading-dot/`*.` suffix forms, `host:port` (host compared) and IP literals.
+/// Case-insensitive; entries may themselves be comma-separated.
 pub fn host_matches_no_proxy(host: &str, no_proxy: &[String]) -> bool {
     let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
     let host = host
@@ -281,12 +250,10 @@ fn split_host_port(entry: &str) -> (&str, Option<&str>) {
     }
 }
 
-/// Joins a route's `base_url` with an incoming request path and optional query.
+/// Joins `base_url`, an incoming path and an optional query.
 ///
-/// The only special case is a base URL ending in `/v1` combined with a path
-/// starting with `/v1/`: the duplicate prefix is collapsed so that
-/// `http://h:3000/v1` + `/v1/chat/completions` becomes
-/// `http://h:3000/v1/chat/completions`.
+/// A base ending in `/v1` plus a path starting with `/v1/` collapses the
+/// duplicate prefix; otherwise the path is appended and the query preserved.
 pub fn upstream_url(
     base_url: &str,
     path: &str,
@@ -327,14 +294,11 @@ pub fn upstream_url(
         .map_err(|err| UpstreamError::InvalidUrl(format!("{joined}: {err}")))
 }
 
-/// Rewrites the top-level `"model"` field of a JSON object body.
+/// Rewrites the top-level `"model"` of a JSON object body.
 ///
-/// * Non-JSON bodies, non-object JSON, and objects without a string `"model"`
-///   are returned untouched (`Cow::Borrowed`) rather than rejected: the
-///   upstream decides what to do with them.
-/// * If the model already matches, the original bytes are returned untouched.
-/// * Otherwise the object is re-serialised with only `"model"` changed; all
-///   other fields and values are semantically identical.
+/// Non-JSON/non-object bodies, objects without a string `"model"` and an
+/// already-matching model return the original bytes. Otherwise only `"model"`
+/// changes; every other field stays semantically identical.
 pub fn rewrite_model<'a>(
     body: &'a [u8],
     resolved_model: &str,
@@ -359,7 +323,6 @@ pub fn rewrite_model<'a>(
             let encoded = serde_json::to_vec(&serde_json::Value::Object(object))?;
             Ok(Cow::Owned(encoded))
         }
-        // No `model`, or a non-string `model`: leave it for the upstream.
         _ => Ok(Cow::Borrowed(body)),
     }
 }
@@ -380,11 +343,9 @@ pub fn is_hop_by_hop(name: &str) -> bool {
     )
 }
 
-/// Filters incoming request headers and injects route credentials.
-///
-/// Drops hop-by-hop headers (including any header named by the incoming
-/// `Connection` header), `Host` and `Content-Length` (the HTTP client sets
-/// them), and replaces client auth when the route configures an API key.
+/// Filters request headers and applies route auth: drops hop-by-hop and
+/// `Connection`-listed headers, `Host` and `Content-Length`; replaces client
+/// auth when the route configures an API key.
 pub fn forward_request_headers(
     incoming: &HeaderMap,
     api_type: ApiType,
@@ -470,11 +431,8 @@ fn connection_listed_headers(headers: &HeaderMap) -> HashSet<String> {
     listed
 }
 
-/// Builds the OpenAI-compatible `GET /v1/models` payload from all alias maps.
-///
-/// The default route exposes bare aliases; other routes expose
-/// `<route>/<alias>`. Routes are sorted by name and aliases by key so the
-/// payload is deterministic.
+/// Builds the `/v1/models` payload: bare aliases for the default route,
+/// `<route>/<alias>` for the rest, sorted deterministically.
 pub fn models_payload(config: &Config) -> serde_json::Value {
     let mut route_names: Vec<&String> = config.routes.keys().collect();
     route_names.sort();
@@ -521,8 +479,6 @@ mod tests {
 
     use crate::config::{StorageConfig, UpstreamProxyConfig};
 
-    // ---- helpers -----------------------------------------------------------
-
     fn route(api_key: Option<&str>, models: &[(&str, &str)]) -> RouteConfig {
         RouteConfig {
             base_url: "http://127.0.0.1:3000/v1".to_string(),
@@ -551,8 +507,6 @@ mod tests {
     fn strings(entries: &[&str]) -> Vec<String> {
         entries.iter().map(|s| s.to_string()).collect()
     }
-
-    // ---- host_matches_no_proxy --------------------------------------------
 
     #[test]
     fn no_proxy_exact_and_case_insensitive() {
@@ -661,8 +615,6 @@ mod tests {
         assert!(!host_matches_no_proxy("other.org", &list));
     }
 
-    // ---- upstream_url ------------------------------------------------------
-
     #[test]
     fn upstream_url_collapses_duplicate_v1_prefix() {
         let url = upstream_url("http://h:3000/v1", "/v1/chat/completions", None).unwrap();
@@ -719,7 +671,6 @@ mod tests {
         assert_eq!(url.query(), Some(""));
         assert_eq!(url.as_str(), "http://h/x?");
 
-        // A leading `?` on the query must not produce a double separator.
         let url = upstream_url("http://h", "/x", Some("?q=1")).unwrap();
         assert_eq!(url.as_str(), "http://h/x?q=1");
     }
@@ -735,8 +686,6 @@ mod tests {
             Err(UpstreamError::InvalidUrl(_))
         ));
     }
-
-    // ---- rewrite_model -----------------------------------------------------
 
     #[test]
     fn rewrite_model_unchanged_returns_borrowed_identical_bytes() {
@@ -774,7 +723,6 @@ mod tests {
             Cow::Borrowed(_)
         ));
 
-        // Non-string model values are left for the upstream to reject.
         let numeric_model = br#"{"model":42}"#;
         assert!(matches!(
             rewrite_model(numeric_model, "b").unwrap(),
@@ -825,11 +773,8 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(parsed["model"], serde_json::json!(model));
         assert_eq!(parsed["x"], serde_json::json!(1));
-        // The encoded bytes must be valid UTF-8 JSON, not a raw byte splice.
         assert!(std::str::from_utf8(&out).is_ok());
     }
-
-    // ---- header filtering --------------------------------------------------
 
     #[test]
     fn is_hop_by_hop_matches_rfc_list_case_insensitively() {
@@ -967,8 +912,6 @@ mod tests {
         assert_eq!(out.get_all("set-cookie").iter().count(), 2);
     }
 
-    // ---- models_payload ----------------------------------------------------
-
     fn models_config() -> Config {
         let mut routes = HashMap::new();
         routes.insert(
@@ -1043,8 +986,6 @@ mod tests {
         assert_eq!(payload["data"][0]["owned_by"], serde_json::json!("local"));
     }
 
-    // ---- UpstreamClient::build --------------------------------------------
-
     #[test]
     fn connect_timeout_is_bounded() {
         assert_eq!(
@@ -1075,7 +1016,6 @@ mod tests {
             assert!(client.proxy_bypassed("api.example.com"));
         }
 
-        // The proxied client uses the same connect-only policy.
         let mut config = tiny_config("http://127.0.0.1:3128", &[]);
         config.request_timeout_secs = 1;
         let client = UpstreamClient::build(&config).unwrap();
@@ -1108,7 +1048,7 @@ mod tests {
         let direct = client.client_for_host("localhost");
         let proxied = client.client_for_host("api.example.com");
         assert!(!std::ptr::eq(direct, proxied));
-        // The same host always gets the cached client, not a fresh one.
+        // Cached per host.
         assert!(std::ptr::eq(
             proxied,
             client.client_for_host("api.example.com")

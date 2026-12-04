@@ -1,10 +1,7 @@
 //! Sparrow binary entry point.
 //!
-//! Loads and validates configuration, opens trace storage, and serves the
-//! proxy and the debug UI/admin APIs on a single listening port. `SIGINT` or
-//! `SIGTERM` triggers a graceful shutdown: the listener stops accepting,
-//! in-flight requests finish, and the storage writer is flushed and joined so
-//! no trace is lost.
+//! Serves the proxy and debug admin APIs on one port and flushes trace storage
+//! on SIGINT/SIGTERM.
 
 use std::future::IntoFuture;
 use std::process::ExitCode;
@@ -19,16 +16,11 @@ use sparrow::config::{Cli, Config};
 use sparrow::proxy::{self, AppState};
 use sparrow::storage::{StorageOptions, TraceStore};
 
-/// Proxy routes registered by [`proxy::router_with_state`]: `/v1/models` and
-/// the `/v1/{*path}` catch-all.
+/// Proxy route entries registered by [`proxy::router_with_state`].
 const PROXY_ROUTE_COUNT: usize = 2;
 
-/// Upper bound on how long graceful shutdown waits for in-flight requests.
-///
-/// Finite requests finish quickly; long-lived SSE clients on
-/// `/_api/traces/stream` would otherwise keep the process alive forever.
-/// Once this deadline passes, remaining connections are closed (their drop
-/// guards still enqueue `cancelled` traces, which the final flush persists).
+/// Upper bound on the graceful drain: long-lived SSE clients would otherwise
+/// keep the process alive forever. Remaining connections are closed afterwards.
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[tokio::main]
@@ -87,7 +79,6 @@ async fn main() -> ExitCode {
     let served = tokio::select! {
         result = &mut server => result,
         () = async {
-            // Wait until the signal handler fired, then bound the drain.
             while !*shutdown_rx.borrow() {
                 if shutdown_rx.changed().await.is_err() {
                     std::future::pending::<()>().await;
@@ -102,11 +93,9 @@ async fn main() -> ExitCode {
             Ok(())
         }
     };
-    // Stop accepting and force-close any connection still draining.
     drop(server);
 
-    // Hyper aborts remaining connection tasks asynchronously, so let them
-    // release their `Arc<AppState>` clones before consuming the storage handle.
+    // Detached connection tasks release their state clones asynchronously.
     let deadline = Instant::now() + Duration::from_secs(1);
     while Arc::strong_count(&state) > 1 && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -117,8 +106,6 @@ async fn main() -> ExitCode {
         Err(err) => error!(error = %err, "http server terminated with an error"),
     }
 
-    // Drop the router-held clones of the state so the storage handle can be
-    // consumed for a clean shutdown (flush pending traces, stop tasks).
     let flush_result = match Arc::try_unwrap(state) {
         Ok(state) => {
             let store = state.store;

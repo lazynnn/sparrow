@@ -1,7 +1,4 @@
-//! Configuration loading for Sparrow.
-//!
-//! Configuration is TOML (`sparrow.toml`), with `${ENV_VAR}` interpolation for
-//! string values, plus a small CLI surface (`--config`, `--listen`).
+//! TOML + `${ENV_VAR}` + CLI configuration loading.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -152,10 +149,8 @@ pub enum ConfigError {
 
 /// Expands `${VAR}` placeholders from the process environment.
 ///
-/// * `${VAR}` is replaced by the value of `VAR` anywhere in the string.
-/// * An unset variable produces [`ConfigError::MissingEnvVar`].
-/// * `$${VAR}` escapes interpolation and yields the literal `${VAR}`.
-/// * Substituted values are never re-expanded.
+/// Unset variables are an error, `$${VAR}` escapes to a literal `${VAR}`, and
+/// substituted values are never re-expanded.
 pub fn expand_env(input: &str) -> Result<String, ConfigError> {
     let mut out = String::with_capacity(input.len());
     let bytes = input.as_bytes();
@@ -170,18 +165,16 @@ pub fn expand_env(input: &str) -> Result<String, ConfigError> {
         }
 
         match (bytes.get(i + 1), bytes.get(i + 2)) {
-            // `$${VAR}` -> literal `${VAR}` (only the escape is consumed).
+            // Escape: emit `$` and let the following `{...}` copy through verbatim.
             (Some(b'$'), Some(b'{')) => {
                 out.push('$');
                 i += 2;
             }
-            // `${VAR}` -> environment lookup.
             (Some(b'{'), _) => match input[i + 2..].find('}') {
                 Some(close_rel) => {
                     let close = i + 2 + close_rel;
                     let var = &input[i + 2..close];
                     if var.is_empty() {
-                        // `${}` is not a valid placeholder; keep it verbatim.
                         out.push_str(&input[i..=close]);
                     } else {
                         match std::env::var(var) {
@@ -200,7 +193,6 @@ pub fn expand_env(input: &str) -> Result<String, ConfigError> {
                     }
                     i = close + 1;
                 }
-                // Unterminated `${`: keep it verbatim.
                 None => {
                     out.push('$');
                     i += 1;
@@ -232,7 +224,7 @@ impl Config {
         Config::from_toml_str(&raw)
     }
 
-    /// Applies CLI overrides; `--listen` wins over the config file value.
+    /// Applies CLI overrides (`--listen` wins over the config file value).
     pub fn apply_cli_overrides(&mut self, cli: &Cli) {
         if let Some(listen) = cli.listen.as_deref() {
             let listen = listen.trim();
@@ -283,11 +275,8 @@ impl Config {
 
     /// Resolves an incoming model string to `(route_name, upstream_model)`.
     ///
-    /// * `"<route>/<key>"` with a configured `<route>` resolves `<key>` through
-    ///   that route's alias map.
-    /// * Anything else falls back to `default_route`, resolving the whole
-    ///   incoming string through its alias map.
-    /// * Unmapped aliases fall back to the original model string.
+    /// A configured `<route>/<key>` prefix selects that route; anything else uses
+    /// `default_route`. Unmapped aliases pass through unchanged.
     pub fn resolve_model(&self, incoming: &str) -> (String, String) {
         if let Some((prefix, model_key)) = incoming.split_once('/') {
             if let Some(route) = self.routes.get(prefix) {
@@ -454,7 +443,6 @@ base_url = "http://127.0.0.1:3000/v1"
     #[test]
     fn expand_env_does_not_re_expand_substituted_values() {
         set_var("SPARROW_TEST_EXPAND_OUTER", "final");
-        // The inner value is itself a placeholder; it must be inserted verbatim.
         set_var("SPARROW_TEST_EXPAND_INNER", "${SPARROW_TEST_EXPAND_OUTER}");
         let out = expand_env("${SPARROW_TEST_EXPAND_INNER}").unwrap();
         unset_var("SPARROW_TEST_EXPAND_INNER");
@@ -464,13 +452,13 @@ base_url = "http://127.0.0.1:3000/v1"
 
     #[test]
     fn example_toml_parses_with_env_expansion() {
-        set_var("OPENROUTER_API_KEY", "sk-test-123");
+        set_var("DEEPSEEK_API_KEY", "sk-test-123");
         let result = Config::from_toml_str(EXAMPLE_TOML);
-        unset_var("OPENROUTER_API_KEY");
+        unset_var("DEEPSEEK_API_KEY");
 
         let config = result.expect("example TOML should parse");
         assert_eq!(config.listen, DEFAULT_LISTEN);
-        assert_eq!(config.default_route, "openrouter");
+        assert_eq!(config.default_route, "deepseek");
         assert_eq!(config.request_timeout_secs, 300);
         assert_eq!(config.storage.path, "sparrow.db");
         assert_eq!(config.storage.retention_days, DEFAULT_RETENTION_DAYS);
@@ -488,12 +476,15 @@ base_url = "http://127.0.0.1:3000/v1"
             Some("qwen3-32b")
         );
 
-        let openrouter = config.routes.get("openrouter").expect("openrouter route");
-        assert_eq!(openrouter.base_url, "https://openrouter.ai/api/v1");
-        assert_eq!(openrouter.api_key.as_deref(), Some("sk-test-123"));
+        let deepseek = config.routes.get("deepseek").expect("deepseek route");
+        assert_eq!(deepseek.base_url, "https://api.deepseek.com/v1");
+        assert_eq!(deepseek.api_key.as_deref(), Some("sk-test-123"));
         assert_eq!(
-            openrouter.models.get("deepseek").map(String::as_str),
-            Some("deepseek/deepseek-chat")
+            deepseek
+                .models
+                .get("deepseek-v4.1-flash")
+                .map(String::as_str),
+            Some("deepseek-flash")
         );
     }
 
@@ -528,8 +519,6 @@ deepseek = "deepseek/deepseek-chat"
 
     #[test]
     fn omitted_default_route_without_openrouter_route_is_validation_error() {
-        // The default still has to name a configured route; without an
-        // `openrouter` route this must fail loudly rather than silently.
         let raw = r#"
 [routes.local]
 base_url = "http://127.0.0.1:3000/v1"
@@ -648,7 +637,6 @@ deepseek = "deepseek/deepseek-chat"
                 "deepseek/deepseek-chat".to_string()
             )
         );
-        // Unmapped key under a configured route passes through unchanged.
         assert_eq!(
             config.resolve_model("openrouter/unknown-model"),
             ("openrouter".to_string(), "unknown-model".to_string())
@@ -657,8 +645,7 @@ deepseek = "deepseek/deepseek-chat"
 
     #[test]
     fn resolve_model_unknown_prefix_falls_back_to_default_route_alias() {
-        // `weird/qwen3` does not name a configured route, so the whole incoming
-        // string is looked up in the default route's alias map.
+        // The whole incoming string is looked up in the default route's alias map.
         let config = Config::from_toml_str(
             r#"
 default_route = "local"
@@ -699,7 +686,6 @@ base_url = "https://openrouter.ai/api/v1"
             config.resolve_model("qwen3"),
             ("local".to_string(), "qwen3-32b".to_string())
         );
-        // Bare model with no alias mapping is passed through untouched.
         assert_eq!(
             config.resolve_model("some-raw-model"),
             ("local".to_string(), "some-raw-model".to_string())
@@ -720,7 +706,6 @@ base_url = "https://openrouter.ai/api/v1"
         config.apply_cli_overrides(&cli);
         assert_eq!(config.listen, "0.0.0.0:9090");
 
-        // Without `--listen` the file value is preserved.
         let mut untouched = Config::from_toml_str(&minimal_toml("")).unwrap();
         let cli = Cli::parse_from(["sparrow"]);
         untouched.apply_cli_overrides(&cli);
@@ -730,6 +715,6 @@ base_url = "https://openrouter.ai/api/v1"
     #[test]
     fn example_toml_constant_is_non_empty() {
         assert!(EXAMPLE_TOML.contains("default_route"));
-        assert!(EXAMPLE_TOML.contains("${OPENROUTER_API_KEY}"));
+        assert!(EXAMPLE_TOML.contains("${DEEPSEEK_API_KEY}"));
     }
 }

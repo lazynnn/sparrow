@@ -1,9 +1,7 @@
 //! Real-HTTP integration tests for the debug UI and admin APIs.
 //!
-//! Each test starts the admin router (and, for the end-to-end test, the merged
-//! proxy + admin router) on an ephemeral loopback port with a temporary SQLite
-//! store, seeds traces directly through [`TraceStore`], and drives the HTTP
-//! surface with `reqwest`. No test touches the external network.
+//! Each test runs the admin (or merged proxy + admin) router on an ephemeral
+//! loopback port against a temporary SQLite store.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -22,10 +20,6 @@ use sparrow::admin;
 use sparrow::config::Config;
 use sparrow::proxy::{self, AppState, TraceEvent, TraceEventKind};
 use sparrow::storage::{Outcome, TraceRecord, TraceStore, TraceSummary};
-
-// ---------------------------------------------------------------------------
-// Harness
-// ---------------------------------------------------------------------------
 
 fn config_toml(base_url: &str) -> String {
     format!(
@@ -236,10 +230,6 @@ fn assert_json_error(status: reqwest::StatusCode, expected: u16, value: &Value, 
     );
 }
 
-// ---------------------------------------------------------------------------
-// UI
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn ui_page_is_embedded_and_self_contained() {
     let env = TestEnv::start(false, "http://127.0.0.1:1/v1").await;
@@ -296,10 +286,6 @@ async fn ui_page_is_embedded_and_self_contained() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// GET /_api/traces
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn trace_list_default_filters_and_pagination() {
     let env = TestEnv::start(false, "http://127.0.0.1:1/v1").await;
@@ -312,7 +298,6 @@ async fn trace_list_default_filters_and_pagination() {
     assert_eq!(body["offset"], 0);
     assert_eq!(ids(&body), ["t5", "t4", "t3", "t2", "t1"]);
 
-    // Empty and unknown parameters are ignored.
     for path in [
         "/_api/traces?route_name=&api_type=&model=&outcome=&unknown=1",
         "/_api/traces?limit=&offset=",
@@ -322,7 +307,6 @@ async fn trace_list_default_filters_and_pagination() {
         assert_eq!(body["total"], 5, "path {path}");
     }
 
-    // Each filter individually.
     let cases: &[(&str, &[&str])] = &[
         ("route_name=local", &["t5", "t2", "t1"]),
         ("route_name=openrouter", &["t4", "t3"]),
@@ -360,7 +344,6 @@ async fn trace_list_default_filters_and_pagination() {
     assert!(ids(&body).is_empty());
     assert_eq!(body["total"], 0);
 
-    // Pagination and ordering (newest first).
     let (_, body) = env.get_json("/_api/traces?limit=2&offset=0").await;
     assert_eq!(ids(&body), ["t5", "t4"]);
     assert_eq!(body["limit"], 2);
@@ -373,7 +356,6 @@ async fn trace_list_default_filters_and_pagination() {
     assert!(ids(&body).is_empty());
     assert_eq!(body["total"], 5);
 
-    // `limit` is clamped into 1..=500.
     let (_, body) = env.get_json("/_api/traces?limit=0").await;
     assert_eq!(body["limit"], 1);
     assert_eq!(ids(&body), ["t5"]);
@@ -404,14 +386,9 @@ async fn trace_list_rejects_invalid_parameters_as_json() {
         assert_json_error(status, 400, &body, "bad_request");
     }
 
-    // The failed requests did not disturb the data.
     let (_, body) = env.get_json("/_api/traces").await;
     assert_eq!(body["total"], 5);
 }
-
-// ---------------------------------------------------------------------------
-// GET /_api/traces/{id}
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn trace_detail_round_trips_binary_payloads() {
@@ -458,7 +435,6 @@ async fn trace_detail_round_trips_binary_payloads() {
     assert_eq!(body["summary"]["id"], "bin-1");
     assert_eq!(body["summary"]["route_name"], "local");
 
-    // The embedded summary is byte-for-byte the list summary.
     let (_, list) = env.get_json("/_api/traces").await;
     let listed = list["traces"]
         .as_array()
@@ -498,12 +474,10 @@ async fn trace_detail_round_trips_binary_payloads() {
         );
     }
 
-    // The raw NUL bytes survive the JSON round-trip exactly.
     assert!(
         base64_decode(body["response_body"]["base64"].as_str().expect("base64")).contains(&0x00)
     );
 
-    // Absent payloads are null with a zero byte count.
     let (status, body) = env.get_json("/_api/traces/absent-1").await;
     assert_eq!(status.as_u16(), 200);
     for field in [
@@ -517,14 +491,9 @@ async fn trace_detail_round_trips_binary_payloads() {
         assert_eq!(body[field]["bytes"], 0, "{field}.bytes");
     }
 
-    // Unknown ids are a JSON 404, not a panic or HTML page.
     let (status, body) = env.get_json("/_api/traces/does-not-exist").await;
     assert_json_error(status, 404, &body, "not_found");
 }
-
-// ---------------------------------------------------------------------------
-// GET /_api/stats
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn stats_report_totals_and_outcomes() {
@@ -551,10 +520,6 @@ async fn stats_report_totals_and_outcomes() {
     assert!(body["uptime_secs"].as_u64().is_some());
     assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
 }
-
-// ---------------------------------------------------------------------------
-// DELETE /_api/traces
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn delete_all_is_durable_and_idempotent() {
@@ -588,7 +553,6 @@ async fn delete_all_is_durable_and_idempotent() {
     let body: Value = response.json().await.expect("delete body");
     assert_eq!(body["deleted"], 0);
 
-    // Unsupported methods on the collection are rejected by the router.
     let response = env
         .client
         .post(env.url("/_api/traces"))
@@ -597,10 +561,6 @@ async fn delete_all_is_durable_and_idempotent() {
         .expect("POST traces");
     assert_eq!(response.status().as_u16(), 405);
 }
-
-// ---------------------------------------------------------------------------
-// SSE: GET /_api/traces/stream
-// ---------------------------------------------------------------------------
 
 fn parse_sse_blocks(buffer: &mut String) -> Vec<(String, Value)> {
     let mut events = Vec::new();
@@ -682,7 +642,7 @@ fn summary(id: &str, kind: &str) -> TraceSummary {
 async fn trace_stream_is_not_shadowed_by_the_id_route() {
     let env = TestEnv::start(false, "http://127.0.0.1:1/v1").await;
 
-    // Static route vs. `/{id}` precedence: this must be 200 SSE, not 404.
+    // `stream` must not be captured by `/{id}`.
     let response = env
         .client
         .get(env.url("/_api/traces/stream"))
@@ -701,7 +661,6 @@ async fn trace_stream_is_not_shadowed_by_the_id_route() {
         "unexpected content-type: {content_type}"
     );
 
-    // Publish one Started and one Completed event for the same trace.
     env.state
         .events
         .send(TraceEvent {
@@ -729,7 +688,7 @@ async fn trace_stream_is_not_shadowed_by_the_id_route() {
 
 #[tokio::test]
 async fn trace_stream_survives_no_subscribers() {
-    // Publishing with no subscribers must never fail a request path.
+    // Publishing must not fail without subscribers.
     let env = TestEnv::start(false, "http://127.0.0.1:1/v1").await;
     let _ = env.state.events.send(TraceEvent {
         kind: TraceEventKind::Started,
@@ -740,7 +699,6 @@ async fn trace_stream_survives_no_subscribers() {
         trace: summary("evt-2", "completed"),
     });
 
-    // The stream still works for a subscriber that arrives afterwards.
     let response = env
         .client
         .get(env.url("/_api/traces/stream"))
@@ -757,10 +715,6 @@ async fn trace_stream_survives_no_subscribers() {
     let events = collect_sse(response, 1, Duration::from_secs(3)).await;
     assert_eq!(events[0].1["trace"]["id"], "evt-3");
 }
-
-// ---------------------------------------------------------------------------
-// End-to-end: merged proxy + admin router
-// ---------------------------------------------------------------------------
 
 async fn start_mock_upstream() -> SocketAddr {
     async fn handler() -> axum::response::Response {
@@ -839,7 +793,6 @@ async fn merged_router_proxies_requests_and_feeds_the_admin_api() {
     let body = wait_for_total(&env, 1).await;
     assert_eq!(body["traces"][0]["id"], trace_id.as_str());
     assert_eq!(body["traces"][0]["route_name"], "mock");
-    // The proxy rewrites the alias to the configured upstream model.
     assert_eq!(body["traces"][0]["model"], "upstream-model");
     assert_eq!(body["traces"][0]["outcome"], "ok");
     assert_eq!(body["traces"][0]["total_tokens"], 10);
@@ -856,15 +809,10 @@ async fn merged_router_proxies_requests_and_feeds_the_admin_api() {
         .expect("request body text");
     assert!(request_body.contains("upstream-model"));
 
-    // The admin surface is on the same port as the proxy.
     let (status, _) = env.get_json("/_api/stats").await;
     assert_eq!(status.as_u16(), 200);
     assert_eq!(env.db_path, env.state.store.db_path());
 }
-
-// ---------------------------------------------------------------------------
-// Graceful shutdown (spawns the real binary)
-// ---------------------------------------------------------------------------
 
 #[cfg(unix)]
 #[tokio::test]
@@ -876,7 +824,6 @@ async fn sigterm_flushes_traces_and_exits_cleanly() {
     sparrow::upstream::install_crypto_provider();
     let mock_addr = start_mock_upstream().await;
 
-    // Pick a free port, then release it for the child process.
     let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("probe listener");
     let port = probe.local_addr().expect("probe addr").port();
     drop(probe);
@@ -921,7 +868,6 @@ alias = "upstream-model"
         .expect("http client");
     let base = format!("http://127.0.0.1:{port}");
 
-    // Wait for the server to accept requests.
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         match client.get(format!("{base}/_ui")).send().await {
@@ -948,7 +894,6 @@ alias = "upstream-model"
         .expect("proxy request through the binary");
     assert_eq!(response.status().as_u16(), 200);
 
-    // Wait until the trace is visible over the admin API.
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let response = client
@@ -992,8 +937,7 @@ alias = "upstream-model"
     .expect("child wait");
     assert!(status.success(), "binary exited with {status:?}");
 
-    // Reopen the temp database in this process: the trace must have been
-    // flushed before exit.
+    // Reopen the DB to prove the trace was flushed before exit.
     let reader = TraceStore::open(&db_path).await.expect("reopen store");
     let traces = reader.list_traces(10).await.expect("list persisted traces");
     assert_eq!(traces.len(), 1, "expected exactly one persisted trace");

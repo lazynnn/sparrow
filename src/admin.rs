@@ -1,30 +1,9 @@
 //! Debug UI and admin APIs (`/_ui`, `/_api/*`).
 //!
-//! The admin router is independent of the proxy router: both are built from the
-//! same [`Arc<AppState>`](crate::proxy::AppState) and merged into the single
-//! listening port (see `src/main.rs`).
-//!
-//! # Endpoints
-//!
-//! * `GET /_ui`, `GET /_ui/` — embedded single-file HTML debug UI
-//!   ([`UI_HTML`]). No build step, no external assets.
-//! * `GET /_api/traces` — newest-first trace list with exact-match filters
-//!   (`route_name`, `api_type`, `model`, `outcome`) and `limit`/`offset`
-//!   pagination. Responds with
-//!   `{"traces": [...], "total": N, "limit": L, "offset": O}` where `total` is
-//!   the number of traces matching the filters *before* pagination.
-//! * `GET /_api/traces/{id}` — one trace with decompressed headers/bodies.
-//! * `GET /_api/traces/stream` — live `trace` events (SSE) from the proxy's
-//!   broadcast bus. Slow consumers that lag are skipped rather than
-//!   disconnected; the stream ends when the bus closes.
-//! * `GET /_api/stats` — storage totals plus per-outcome counts, process
-//!   uptime and the crate version.
-//! * `DELETE /_api/traces` — delete every trace (cold bodies cascade) and
-//!   return the number deleted. Idempotent.
-//!
-//! Every error response is JSON of the shape
-//! `{"error": {"type": "...", "message": "..."}}`. Internal storage details
-//! (paths, SQL) are logged via `tracing` but never returned to clients.
+//! Routes: embedded UI, trace list/detail, live SSE trace events, stats and
+//! delete-all. Errors are always JSON. The router is built from the same
+//! [`AppState`](crate::proxy::AppState) as the proxy and merged onto the
+//! single listening port.
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -57,24 +36,18 @@ const DEFAULT_LIMIT: u32 = 100;
 /// Maximum page size for `GET /_api/traces`.
 const MAX_LIMIT: u32 = 500;
 
-/// Process start reference used for `uptime_secs`.
-///
-/// The standard library does not expose the process start time, so the clock
-/// is anchored when the admin router is first built (immediately before the
-/// listener is bound in `src/main.rs`). Tests build a router per environment,
-/// so uptime in tests is measured from that environment's construction.
+/// Reference point for `uptime_secs`, anchored at admin-router construction
+/// because the standard library exposes no process start time.
 static PROCESS_START: OnceLock<Instant> = OnceLock::new();
 
 fn process_start() -> Instant {
     *PROCESS_START.get_or_init(Instant::now)
 }
 
-/// Builds the admin/debug router from already-shared proxy state.
+/// Builds the admin/debug router from shared proxy state, ready to merge.
 ///
-/// The returned router is `Router<()>`: state is attached, so it can be merged
-/// into [`crate::proxy::router_with_state`].
+/// Also anchors the uptime clock used by `/_api/stats`.
 pub fn router(state: Arc<AppState>) -> Router {
-    // Anchor the uptime clock as early as possible.
     let _ = process_start();
 
     Router::new()
@@ -87,10 +60,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-/// Binds `listen` and serves only the admin router (convenience helper).
-///
-/// Production uses [`router`] merged into the proxy router on one port; this
-/// helper exists for tools and tests that want the admin surface alone.
+/// Binds `listen` and serves only the admin router.
 pub async fn serve(state: Arc<AppState>, listen: &str) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(listen)
         .await
@@ -100,10 +70,6 @@ pub async fn serve(state: Arc<AppState>, listen: &str) -> anyhow::Result<()> {
     axum::serve(listener, router(state)).await?;
     Ok(())
 }
-
-// ---------------------------------------------------------------------------
-// Errors
-// ---------------------------------------------------------------------------
 
 #[derive(Serialize)]
 struct ErrorBody {
@@ -141,10 +107,6 @@ fn storage_failure(context: &str, err: impl std::fmt::Display) -> Response {
     )
 }
 
-// ---------------------------------------------------------------------------
-// UI
-// ---------------------------------------------------------------------------
-
 async fn ui_handler() -> Response {
     (
         [(
@@ -155,10 +117,6 @@ async fn ui_handler() -> Response {
     )
         .into_response()
 }
-
-// ---------------------------------------------------------------------------
-// GET /_api/traces
-// ---------------------------------------------------------------------------
 
 #[derive(Serialize)]
 struct ListResponse {
@@ -245,15 +203,8 @@ fn parse_u32(params: &HashMap<String, String>, key: &str) -> Result<Option<u32>,
     }
 }
 
-// ---------------------------------------------------------------------------
-// GET /_api/traces/{id}
-// ---------------------------------------------------------------------------
-
-/// One decompressed cold payload.
-///
-/// `text` is a lossy UTF-8 rendering for display; `base64` is the exact
-/// standard-alphabet (padded) encoding so binary payloads round-trip
-/// losslessly. Both are `null` when the payload was absent.
+/// One decompressed payload: lossy `text` for display plus exact `base64`
+/// bytes; both are `null` when the payload was absent.
 #[derive(Serialize)]
 struct PayloadDto {
     text: Option<String>,
@@ -302,9 +253,8 @@ impl PayloadDto {
     }
 }
 
-/// Standard base64 (RFC 4648, `+/` alphabet, `=` padding).
-///
-/// Implemented locally because no base64 crate is a declared dependency.
+/// Standard base64 (RFC 4648). Hand-rolled because no base64 crate is a
+/// declared dependency.
 fn base64_encode(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
@@ -331,23 +281,16 @@ fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
-// ---------------------------------------------------------------------------
-// GET /_api/traces/stream (SSE)
-// ---------------------------------------------------------------------------
-
 /// Streams [`TraceEvent`]s as SSE `trace` events.
 ///
-/// Static route vs. `/_api/traces/{id}`: axum's router (matchit) gives static
-/// segments precedence over dynamic ones, so `stream` is never captured as a
-/// trace id. `admin_integration.rs` asserts this with a real request.
+/// The static path wins over `/_api/traces/{id}`. Lagged subscribers skip
+/// missed events instead of terminating, and the stream ends when the bus
+/// closes.
 async fn trace_stream(
     State(state): State<Arc<AppState>>,
 ) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
     let receiver = state.events.subscribe();
 
-    // `BroadcastStream` yields `Lagged(n)` as an error item and keeps going, so
-    // skipping errors drops only the missed events and never ends the stream.
-    // It ends when the broadcast channel is closed.
     let stream = BroadcastStream::new(receiver).filter_map(|item| async move {
         match item {
             Ok(event) => encode_sse_event(&event),
@@ -371,10 +314,6 @@ fn encode_sse_event(event: &TraceEvent) -> Option<Result<Event, Infallible>> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// GET /_api/stats
-// ---------------------------------------------------------------------------
-
 #[derive(Serialize)]
 struct OutcomeCounts {
     ok: u64,
@@ -395,13 +334,13 @@ struct StatsResponse {
     version: &'static str,
 }
 
+/// Storage totals, per-outcome counts, uptime and the crate version.
 async fn stats(State(state): State<Arc<AppState>>) -> Response {
     let storage = match state.store.stats().await {
         Ok(stats) => stats,
         Err(err) => return storage_failure("reading stats", err),
     };
 
-    // Five indexed `COUNT(*)` queries against the outcome index.
     let mut outcomes = OutcomeCounts {
         ok: 0,
         upstream_error: 0,
@@ -444,10 +383,6 @@ async fn stats(State(state): State<Arc<AppState>>) -> Response {
     })
     .into_response()
 }
-
-// ---------------------------------------------------------------------------
-// DELETE /_api/traces
-// ---------------------------------------------------------------------------
 
 #[derive(Serialize)]
 struct DeleteResponse {

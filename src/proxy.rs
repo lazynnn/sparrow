@@ -1,39 +1,11 @@
-//! Pass-through HTTP proxy, trace recording and live trace events.
+//! Pass-through HTTP proxy: model-based routing, byte-exact forwarding,
+//! full-body tracing and live trace events.
 //!
-//! The proxy exposes a single axum [`Router`]:
-//!
-//! * `GET /v1/models` — OpenAI-compatible model list built from every route's
-//!   alias map (see [`crate::upstream::models_payload`]).
-//! * Every other `/v1/*` request — forwarded verbatim to the route selected by
-//!   the request body's `"model"` field.
-//!
-//! Behaviour highlights:
-//!
-//! * **Only `"model"` is rewritten.** The request body is buffered (up to
-//!   [`MAX_REQUEST_BODY_BYTES`], 128 MiB; larger bodies get `413`) so the model
-//!   can be resolved and rewritten. Every other byte of the body is forwarded
-//!   unchanged (via [`crate::upstream::rewrite_model`]).
-//! * **Responses are passed through byte-for-byte.** Status, non-hop-by-hop
-//!   headers and the raw body (JSON or SSE) are forwarded exactly as received.
-//! * **Streaming is unbuffered.** Upstream chunks are yielded to the client as
-//!   they arrive while being accumulated for the trace. All bytes are kept,
-//!   never truncated. There is no total stream duration cap, but a per-chunk
-//!   idle deadline (`request_timeout_secs`) ends stalled streams with a
-//!   `timeout` trace; the first chunk is awaited under a similar deadline
-//!   before the status line is committed, so an initial stall still returns
-//!   `504`.
-//! * **Client disconnect cancels the upstream request.** The response stream
-//!   owns a drop guard; if it is dropped before the upstream stream ends, the
-//!   upstream task is aborted and a `cancelled` trace with the partial body is
-//!   persisted. Normal completion disarms the guard, so exactly one trace per
-//!   request is written.
-//! * **Every proxied request emits events.** A `started` event is emitted when
-//!   the request is accepted and a `completed` event when its trace is
-//!   finalized (including timeout / proxy-error / cancellation outcomes).
-//!
-//! Header bytes stored in traces use a stable, lossy text encoding: one
-//! `name: value\r\n` line per header value (repeated headers produce repeated
-//! lines, non-UTF-8 bytes are replaced with `U+FFFD`).
+//! `GET /v1/models` is served locally; all other `/v1/*` requests are forwarded
+//! verbatim except for the top-level `"model"` field. Responses (JSON or SSE)
+//! are streamed back byte-for-byte while being accumulated for the trace.
+//! Client disconnects cancel the upstream request and persist a `cancelled`
+//! trace. Stored header bytes use `name: value\r\n` lines (lossy UTF-8).
 
 use std::borrow::Cow;
 use std::pin::Pin;
@@ -63,29 +35,12 @@ use crate::upstream::{self, UpstreamClient, UpstreamError};
 /// Capacity of the trace event broadcast channel.
 pub const EVENT_CHANNEL_CAPACITY: usize = 1024;
 
-/// Ceiling for reqwest's per-request total deadline.
-///
-/// The upstream clients built in [`crate::upstream`] carry a client-wide
-/// `request_timeout_secs` deadline, and reqwest applies that deadline to the
-/// whole exchange *including the response body*. That would cut long SSE
-/// streams mid-flight. The proxy instead overrides the per-request deadline
-/// with this generous ceiling and enforces its own bounds:
-///
-/// * connect + response headers: `tokio::time::timeout(request_timeout_secs)`
-///   (see the request-send phase below),
-/// * first streaming chunk: `tokio::time::timeout(request_timeout_secs)` before
-///   the response status is committed, so an initial stall can still be a 504,
-/// * non-streaming response body: the remaining `request_timeout_secs` budget
-///   around the body read,
-/// * streaming response body: no total cap (SSE streams may legitimately
-///   outlive the request timeout), but every chunk wait is bounded by
-///   `request_timeout_secs` as an idle deadline.
+/// Ceiling for reqwest's per-request deadline, so a client-wide total timeout
+/// cannot cut long SSE streams. Phase-level bounds live in [`proxy_handler`].
 const UPSTREAM_DEADLINE_CEILING: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
-/// Maximum request body size buffered by the proxy (128 MiB).
-///
-/// Bodies larger than this are rejected with `413 Payload Too Large` and are
-/// not proxied (and therefore not traced).
+/// Maximum request body size buffered by the proxy (128 MiB). Larger bodies
+/// are rejected with `413` and are not proxied or traced.
 pub const MAX_REQUEST_BODY_BYTES: usize = 128 * 1024 * 1024;
 
 /// Kinds of trace events published on the shared [`event_bus`].
@@ -146,18 +101,14 @@ pub fn event_bus() -> broadcast::Sender<TraceEvent> {
     broadcast::channel(EVENT_CHANNEL_CAPACITY).0
 }
 
-/// Builds the ready-to-serve proxy router.
-///
-/// The returned router is `Router<()>` (state already attached), so additional
-/// routes (for example the debug UI) can be merged in later.
+/// Builds the ready-to-serve proxy router (state already attached), so
+/// additional routes such as the debug UI can be merged in later.
 pub fn router(state: AppState) -> Router {
     router_with_state(Arc::new(state))
 }
 
-/// Builds the proxy router from an already-shared [`AppState`].
-///
-/// This is useful when the same state must also be handed to additional
-/// routers (for example the debug UI) that are merged into the proxy router.
+/// Builds the proxy router from an already-shared [`AppState`], for callers
+/// that also merge other routers using the same state.
 pub fn router_with_state(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/v1/models", get(models_handler))
@@ -176,14 +127,17 @@ pub async fn serve(state: AppState, listen: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Handlers
-// ---------------------------------------------------------------------------
-
 async fn models_handler(State(state): State<Arc<AppState>>) -> Response {
     axum::Json(upstream::models_payload(&state.config)).into_response()
 }
 
+/// Proxies one `/v1/*` request: resolves and rewrites `model`, forwards the
+/// request with the route's credentials, and streams the response back while
+/// recording a trace. Timeouts are enforced per phase (headers, first chunk,
+/// body) so long SSE streams are not cut, and the status line is committed only
+/// after the first streaming chunk arrives so an initial stall can still be a
+/// `504`. If the client disconnects mid-stream, the response stream's drop
+/// guard aborts the upstream request and records a `cancelled` trace.
 async fn proxy_handler(State(state): State<Arc<AppState>>, request: Request) -> Response {
     let started = Instant::now();
     let (parts, body) = request.into_parts();
@@ -193,9 +147,8 @@ async fn proxy_handler(State(state): State<Arc<AppState>>, request: Request) -> 
     let incoming_headers = parts.headers;
     let api_type = api_type_for_path(&path);
 
-    let request_headers = serialize_headers(&incoming_headers);
+    let request_headers = serialize_headers_for_storage(&incoming_headers);
 
-    // Buffer the request body; this is the only buffering the proxy does.
     let body_bytes = match read_request_body(body).await {
         Ok(bytes) => bytes.to_vec(),
         Err(BodyReadError::TooLarge) => {
@@ -252,7 +205,6 @@ async fn proxy_handler(State(state): State<Arc<AppState>>, request: Request) -> 
         );
     };
 
-    // Rewrite only the model field; everything else stays byte-identical.
     let forward_body: Vec<u8> = match meta.model.as_deref() {
         Some(_) => match upstream::rewrite_model(&body_bytes, &resolved_model) {
             Ok(Cow::Borrowed(bytes)) => bytes.to_vec(),
@@ -271,7 +223,6 @@ async fn proxy_handler(State(state): State<Arc<AppState>>, request: Request) -> 
         },
         None => body_bytes,
     };
-    // Trace what is actually sent upstream (the only changed field is `model`).
     init.request_body = Some(forward_body.clone());
 
     let url = match upstream::upstream_url(&route.base_url, &path, query.as_deref()) {
@@ -293,7 +244,6 @@ async fn proxy_handler(State(state): State<Arc<AppState>>, request: Request) -> 
     let send_body =
         !forward_body.is_empty() || matches!(method, Method::POST | Method::PUT | Method::PATCH);
 
-    // Send the request (headers phase) in a task so the drop guard can abort it.
     let send = async move {
         let builder = client
             .request(method, url)
@@ -381,8 +331,6 @@ async fn proxy_handler(State(state): State<Arc<AppState>>, request: Request) -> 
     }
 
     if is_stream {
-        // Wait for the first chunk before committing to a status line: a stall
-        // before the first byte can still be reported to the client as a 504.
         let mut upstream_stream = response.bytes_stream();
         let first = tokio::time::timeout(timeout, upstream_stream.next()).await;
         let first = match first {
@@ -398,7 +346,6 @@ async fn proxy_handler(State(state): State<Arc<AppState>>, request: Request) -> 
                 return error_response(StatusCode::GATEWAY_TIMEOUT, "timeout", &message);
             }
             Ok(None) => {
-                // Upstream ended without sending any body bytes.
                 pending.finalize();
                 return build_response(status, forward_response_headers, Body::empty());
             }
@@ -438,13 +385,7 @@ async fn proxy_handler(State(state): State<Arc<AppState>>, request: Request) -> 
         );
         build_response(status, forward_response_headers, body)
     } else {
-        // Read the body chunk-by-chunk so TTFB is measured at the first bytes
-        // rather than when the last byte arrives, and bound the read with the
-        // configured request timeout (non-streaming responses have a finite
-        // body, unlike SSE streams).
         let mut stream = response.bytes_stream();
-        // Bound the whole request (headers phase already consumed part of the
-        // budget) rather than granting a fresh timeout for the body.
         let remaining = timeout.saturating_sub(started.elapsed());
         let read = tokio::time::timeout(remaining, async {
             while let Some(chunk) = stream.next().await {
@@ -497,10 +438,6 @@ async fn proxy_handler(State(state): State<Arc<AppState>>, request: Request) -> 
     }
 }
 
-// ---------------------------------------------------------------------------
-// Request body / metadata helpers
-// ---------------------------------------------------------------------------
-
 enum BodyReadError {
     TooLarge,
     Other(String),
@@ -527,10 +464,8 @@ struct RequestMeta {
     stream: bool,
 }
 
-/// Extracts `"model"` (string) and `"stream"` (JSON `true`) from a JSON object.
-///
-/// Non-JSON bodies, non-object JSON and wrong-typed fields are treated as
-/// absent; the upstream then decides what to do with them.
+/// Extracts `"model"` and `"stream"` from a JSON object; non-JSON bodies and
+/// wrong-typed fields are treated as absent.
 fn request_meta(body: &[u8]) -> RequestMeta {
     let Ok(serde_json::Value::Object(object)) = serde_json::from_slice(body) else {
         return RequestMeta::default();
@@ -556,10 +491,6 @@ fn is_event_stream(headers: &HeaderMap) -> bool {
         .unwrap_or(false)
 }
 
-// ---------------------------------------------------------------------------
-// Response helpers
-// ---------------------------------------------------------------------------
-
 fn build_response(status: StatusCode, headers: HeaderMap, body: Body) -> Response {
     let mut response = Response::new(body);
     *response.status_mut() = status;
@@ -584,21 +515,45 @@ fn error_response(status: StatusCode, kind: &str, message: &str) -> Response {
     build_response(status, headers, Body::from(body))
 }
 
+/// Header names whose values must never be persisted verbatim.
+const SENSITIVE_STORAGE_HEADERS: &[&str] = &[
+    "authorization",
+    "proxy-authorization",
+    "x-api-key",
+    "api-key",
+];
+
+fn is_sensitive_storage_header(name: &str) -> bool {
+    SENSITIVE_STORAGE_HEADERS
+        .iter()
+        .any(|sensitive| name.eq_ignore_ascii_case(sensitive))
+}
+
 /// Serialises headers as `name: value\r\n` lines (lossy UTF-8, stable format).
 fn serialize_headers(headers: &HeaderMap) -> Vec<u8> {
+    serialize_header_lines(headers, false)
+}
+
+/// Serialises request headers for persistence, replacing credential values with
+/// `[REDACTED]`. Forwarding always uses the unredacted header map.
+fn serialize_headers_for_storage(headers: &HeaderMap) -> Vec<u8> {
+    serialize_header_lines(headers, true)
+}
+
+fn serialize_header_lines(headers: &HeaderMap, redact_credentials: bool) -> Vec<u8> {
     let mut out = Vec::new();
     for (name, value) in headers.iter() {
         out.extend_from_slice(name.as_str().as_bytes());
         out.extend_from_slice(b": ");
-        out.extend_from_slice(String::from_utf8_lossy(value.as_bytes()).as_bytes());
+        if redact_credentials && is_sensitive_storage_header(name.as_str()) {
+            out.extend_from_slice(b"[REDACTED]");
+        } else {
+            out.extend_from_slice(String::from_utf8_lossy(value.as_bytes()).as_bytes());
+        }
         out.extend_from_slice(b"\r\n");
     }
     out
 }
-
-// ---------------------------------------------------------------------------
-// Trace bookkeeping
-// ---------------------------------------------------------------------------
 
 /// Immutable fields captured when a request is accepted.
 struct TraceInit {
@@ -652,12 +607,9 @@ fn emit_started(events: &broadcast::Sender<TraceEvent>, init: &TraceInit) {
     });
 }
 
-/// Mutable state of one in-flight trace.
-///
-/// For streaming responses this lives behind a `Mutex` shared by the response
-/// stream and its drop guard. `finalize` is idempotent: whichever path (normal
-/// completion, stream error or client disconnect) gets there first writes the
-/// one and only trace record.
+/// Mutable state of one in-flight trace, shared with the response stream's drop
+/// guard. [`PendingTrace::finalize`] is idempotent, so exactly one trace is
+/// written regardless of which path gets there first.
 struct PendingTrace {
     state: Arc<AppState>,
     id: String,
@@ -705,7 +657,7 @@ impl PendingTrace {
         }
     }
 
-    /// Records one response chunk (feeds the usage parser and captures TTFB).
+    /// Appends one response chunk and records TTFB on the first non-empty one.
     fn on_chunk(&mut self, chunk: &[u8]) {
         if !chunk.is_empty() && self.ttfb_ms.is_none() {
             self.ttfb_ms = Some(elapsed_ms(self.started));
@@ -714,8 +666,8 @@ impl PendingTrace {
         self.body.extend_from_slice(chunk);
     }
 
-    /// Finalizes the trace exactly once: enqueues the record and emits the
-    /// `completed` event. Safe to call from a `Drop` implementation.
+    /// Writes the trace record and emits `completed`, at most once; safe from
+    /// `Drop`.
     fn finalize(&mut self) {
         if self.finished {
             return;
@@ -826,15 +778,8 @@ fn finish_error(
     )
 }
 
-// ---------------------------------------------------------------------------
-// Streaming response body
-// ---------------------------------------------------------------------------
-
-/// Aborts a spawned task when dropped, unless disarmed first.
-///
-/// This covers the window between spawning the upstream send and receiving the
-/// response headers: if the client disappears while we await those headers, the
-/// handler future is dropped and the upstream request is aborted with it.
+/// Aborts a spawned task on drop unless disarmed; covers a client disconnect
+/// while awaiting the upstream response headers.
 struct AbortOnDrop(Option<AbortHandle>);
 
 impl AbortOnDrop {
@@ -851,12 +796,8 @@ impl Drop for AbortOnDrop {
     }
 }
 
-/// Drop guard owned by the response stream.
-///
-/// If the stream is dropped before it reaches the end (client disconnect), the
-/// upstream task is aborted and a `cancelled` trace with the partial body is
-/// written. When the stream finishes normally `finalize` has already run and
-/// the guard is a no-op.
+/// Aborts the upstream request and records a `cancelled` trace if the response
+/// stream is dropped before [`PendingTrace::finalize`] has run.
 struct StreamGuard {
     shared: Arc<Mutex<PendingTrace>>,
     abort: Option<AbortHandle>,
@@ -864,16 +805,12 @@ struct StreamGuard {
 
 impl Drop for StreamGuard {
     fn drop(&mut self) {
-        // A poisoned lock means a previous panic already lost the trace state;
-        // never panic again from a destructor.
         let Ok(mut pending) = self.shared.lock() else {
             return;
         };
         if pending.finished {
-            // Normal completion (or a stream error) already wrote the trace.
             return;
         }
-        // Disarmed on normal completion because `finished` is set first.
         if let Some(abort) = self.abort.take() {
             abort.abort();
         }
@@ -891,6 +828,9 @@ struct StreamState<S> {
     _guard: StreamGuard,
 }
 
+/// Replays `first` and continues the upstream stream with a per-chunk idle
+/// deadline (no total cap), finalizing the trace normally, on idle timeout, or
+/// through the drop guard if the client disconnects.
 fn stream_body<S>(
     shared: Arc<Mutex<PendingTrace>>,
     upstream: S,
@@ -914,14 +854,10 @@ where
     };
 
     let stream = futures_util::stream::unfold(state, |mut state| async move {
-        // The first chunk was already read (and accounted for) before the
-        // response headers were committed, so replay it without polling.
         if let Some(first) = state.first.take() {
             return Some((Ok::<Bytes, std::io::Error>(first), state));
         }
 
-        // Per-chunk idle deadline: no total cap on the stream duration, but a
-        // stall longer than `request_timeout_secs` ends it with a timeout trace.
         match tokio::time::timeout(state.idle, state.inner.next()).await {
             Ok(Some(Ok(chunk))) => {
                 if let Ok(mut pending) = state.shared.lock() {
@@ -951,9 +887,6 @@ where
                 None
             }
             Err(_) => {
-                // Idle timeout: finalize Timeout exactly once and end the
-                // response stream cleanly. The guard sees `finished` and will
-                // not enqueue a second (cancelled) trace.
                 if let Ok(mut pending) = state.shared.lock() {
                     if !pending.finished {
                         pending.outcome = Outcome::Timeout;
@@ -972,10 +905,6 @@ where
     Body::from_stream(stream)
 }
 
-// ---------------------------------------------------------------------------
-// Small helpers
-// ---------------------------------------------------------------------------
-
 fn elapsed_ms(started: Instant) -> f64 {
     started.elapsed().as_secs_f64() * 1000.0
 }
@@ -983,10 +912,6 @@ fn elapsed_ms(started: Instant) -> f64 {
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -1066,6 +991,74 @@ mod tests {
         let text = String::from_utf8(serialize_headers(&headers)).expect("valid utf8 output");
         assert!(text.starts_with("x-binary: a"));
         assert!(text.ends_with("\r\n"));
+    }
+
+    #[test]
+    fn storage_serializer_redacts_each_sensitive_name_case_insensitively() {
+        for name in [
+            "authorization",
+            "Authorization",
+            "AUTHORIZATION",
+            "proxy-authorization",
+            "Proxy-Authorization",
+            "x-api-key",
+            "X-Api-Key",
+            "api-key",
+            "Api-Key",
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(name, HeaderValue::from_static("secret-value"));
+            let text = String::from_utf8(serialize_headers_for_storage(&headers)).unwrap();
+            assert_eq!(
+                text,
+                format!("{}: [REDACTED]\r\n", name.to_ascii_lowercase()),
+                "case {name} was not redacted"
+            );
+        }
+    }
+
+    #[test]
+    fn storage_serializer_preserves_non_sensitive_headers() {
+        let mut headers = HeaderMap::new();
+        headers.insert("content-type", HeaderValue::from_static("application/json"));
+        headers.insert("x-request-id", HeaderValue::from_static("req-1"));
+        headers.insert("cookie", HeaderValue::from_static("session=abc"));
+
+        let stored = serialize_headers_for_storage(&headers);
+        assert_eq!(stored, serialize_headers(&headers));
+        let text = String::from_utf8(stored).unwrap();
+        assert!(text.contains("cookie: session=abc\r\n"));
+    }
+
+    #[test]
+    fn storage_serializer_redacts_multiple_credentials() {
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", HeaderValue::from_static("Bearer one"));
+        headers.insert("x-api-key", HeaderValue::from_static("two"));
+        headers.insert("api-key", HeaderValue::from_static("three"));
+        headers.insert("x-request-id", HeaderValue::from_static("keep"));
+
+        let text = String::from_utf8(serialize_headers_for_storage(&headers)).unwrap();
+        assert_eq!(text.matches("[REDACTED]").count(), 3);
+        assert!(!text.contains("one"));
+        assert!(!text.contains("two"));
+        assert!(!text.contains("three"));
+        assert!(text.contains("x-request-id: keep\r\n"));
+    }
+
+    #[test]
+    fn storage_serializer_empty_and_non_utf8_credentials() {
+        assert!(serialize_headers_for_storage(&HeaderMap::new()).is_empty());
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "authorization",
+            HeaderValue::from_bytes(b"\xff\xfe").expect("opaque header value"),
+        );
+        assert_eq!(
+            serialize_headers_for_storage(&headers),
+            b"authorization: [REDACTED]\r\n"
+        );
     }
 
     #[test]

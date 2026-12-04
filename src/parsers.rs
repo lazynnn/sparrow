@@ -1,21 +1,9 @@
-//! Protocol usage/token/cost extraction.
+//! Protocol usage/token/cost extraction for non-streaming JSON and SSE.
 //!
-//! Sparrow forwards upstream response bodies verbatim, so token accounting has
-//! to be recovered from whatever the upstream protocol emits:
-//!
-//! * `chat_completions` — OpenAI-compatible JSON / `data:` SSE.
-//! * `responses` — OpenAI Responses API, usage nested under `response.usage`.
-//! * `messages` — Anthropic Messages API, usage split across
-//!   `message_start` / `message_delta` events.
-//! * `systemone` — chat-completions-like shape (both naming conventions).
-//! * `other` — best-effort generic scan for any `usage` object.
-//!
-//! [`UsageParser`] is incremental: raw bytes can be fed in arbitrary chunks
-//! (SSE lines, CRLF sequences and JSON objects may be split across chunks) and
-//! the accumulated value is returned by [`UsageParser::finish`].
-//!
-//! Extraction is deliberately forgiving: malformed stream lines are ignored
-//! (logged at trace level) and a response without usage yields all zeros.
+//! Supports `chat_completions`, `responses`, `messages`, `systemone` and a
+//! best-effort `other` fallback. [`UsageParser`] accepts raw bytes in arbitrary
+//! chunks and is deliberately forgiving: malformed stream lines are ignored and
+//! responses without usage yield all zeros.
 
 use std::fmt;
 
@@ -56,10 +44,7 @@ impl fmt::Display for ApiType {
     }
 }
 
-/// Map a request path to its protocol.
-///
-/// The query string and any trailing slashes are ignored; only exact matches of
-/// the four known prefixes produce a non-`Other` result.
+/// Map a request path to its protocol, ignoring the query string and trailing slashes.
 pub fn api_type_for_path(path: &str) -> ApiType {
     let path = path
         .split(['?', '#'])
@@ -86,8 +71,7 @@ pub struct Usage {
 }
 
 impl Usage {
-    /// Clamp negative counters and derive `total_tokens` when upstream omitted
-    /// it. Costs are left untouched (upstreams may legitimately omit them).
+    /// Clamp negative counters and derive `total_tokens` when omitted; cost is untouched.
     pub fn normalize(&mut self) {
         self.prompt_tokens = self.prompt_tokens.max(0);
         self.completion_tokens = self.completion_tokens.max(0);
@@ -203,9 +187,8 @@ fn apply_direct(usage: &mut Usage, parts: &UsageParts, derive_total: bool) {
     }
 }
 
-/// Streaming variant of [`apply_direct`]: only non-zero values replace the
-/// accumulator so a chunk that only carries `completion_tokens` does not wipe
-/// a previously seen prompt count ("last non-zero usage wins").
+/// Streaming variant of [`apply_direct`]: last non-zero field wins, so partial
+/// chunks cannot wipe previously seen counts.
 fn merge_positive(usage: &mut Usage, parts: &UsageParts) {
     if let Some(value) = parts.prompt {
         if value != 0 {
@@ -288,11 +271,8 @@ impl UsageParser {
         }
     }
 
-    /// Feed raw response bytes in arrival order.
-    ///
-    /// Streaming parsers consume complete lines as they appear and buffer any
-    /// partial trailing line for the next chunk. Non-streaming parsers simply
-    /// buffer everything until [`UsageParser::finish`].
+    /// Feed raw response bytes in arrival order; partial SSE lines are buffered
+    /// until the next chunk, and non-stream bodies accumulate until `finish`.
     pub fn push(&mut self, chunk: &[u8]) {
         if self.finished {
             return;
@@ -313,9 +293,7 @@ impl UsageParser {
         self.usage
     }
 
-    /// Flush buffered bytes, normalize, and return the final value.
-    ///
-    /// Idempotent; subsequent calls return the same value.
+    /// Flush buffered bytes, normalize and return the final usage; idempotent.
     pub fn finish(&mut self) -> Usage {
         if self.finished {
             return self.usage;
@@ -356,6 +334,7 @@ impl UsageParser {
         self.is_stream
     }
 
+    /// Parse one SSE line, also accepting bare JSON lines from non-conforming upstreams.
     fn process_sse_line(&mut self, line: &[u8]) {
         let text = String::from_utf8_lossy(line);
         let text = text.trim();
@@ -372,7 +351,6 @@ impl UsageParser {
         {
             return;
         } else if text.starts_with('{') || text.starts_with('[') {
-            // Some upstreams emit bare JSON lines instead of `data:` frames.
             text
         } else {
             tracing::trace!(
@@ -483,17 +461,16 @@ impl UsageParser {
         }
     }
 
+    /// Apply message usage: prompt is the last positive input count and
+    /// completion is assigned, not summed, because Anthropic's delta output
+    /// count is cumulative.
     fn apply_messages_parts(&mut self, parts: &UsageParts) {
         if let Some(prompt) = parts.prompt {
-            // Keep the `message_start` prompt count unless a later event
-            // explicitly reports a positive replacement.
             if prompt > 0 || self.usage.prompt_tokens == 0 {
                 self.usage.prompt_tokens = prompt.max(0);
             }
         }
         if let Some(completion) = parts.completion {
-            // Anthropic's `message_delta` usage is cumulative final output;
-            // assign (do not add) so repeated deltas cannot double count.
             self.usage.completion_tokens = completion.max(0);
         }
         self.usage.total_tokens = match parts.total {
@@ -516,10 +493,8 @@ fn strip_line_ending(line: &[u8]) -> &[u8] {
     line.strip_suffix(b"\r").unwrap_or(line)
 }
 
-/// Parse a complete non-streaming JSON response body.
-///
-/// Empty (or whitespace-only) bodies yield [`Usage::default`]; only invalid
-/// JSON is an error.
+/// Parse a complete non-streaming body: empty input yields [`Usage::default`],
+/// invalid JSON is an error.
 pub fn parse_non_streaming(api_type: ApiType, body: &[u8]) -> Result<Usage, ParseError> {
     if body.iter().all(|byte| byte.is_ascii_whitespace()) {
         return Ok(Usage::default());
@@ -652,7 +627,7 @@ mod tests {
         );
 
         let mut parser = UsageParser::new(ApiType::ChatCompletions, true);
-        // 3-byte chunks guarantee splits inside `data:`, JSON keys and CRLF.
+        // 3-byte chunks split `data:`, JSON keys and CRLF.
         feed_in_chunks(&mut parser, sse, 3);
         assert_usage(parser.finish(), 11, 22, 33, 0.002);
     }
@@ -697,7 +672,7 @@ mod tests {
         feed_in_chunks(&mut parser, sse, 7);
         assert_usage(parser.finish(), 25, 15, 40, 0.0);
 
-        // Byte-at-a-time: every SSE line and JSON payload is split.
+        // Byte-at-a-time splits every line and payload.
         let mut split_parser = UsageParser::new(ApiType::Messages, true);
         feed_in_chunks(&mut split_parser, sse, 1);
         assert_usage(split_parser.finish(), 25, 15, 40, 0.0);
@@ -760,7 +735,6 @@ mod tests {
         );
         assert_eq!(parser.finish(), Usage::default());
 
-        // A malformed line must not stop later valid usage from being parsed.
         let mut parser = UsageParser::new(ApiType::ChatCompletions, true);
         parser.push(b"data: not-json\n");
         parser.push(b"garbage\n");
@@ -865,7 +839,6 @@ mod tests {
         assert_eq!(first, second);
         assert_usage(first, 1, 2, 3, 0.0);
 
-        // Must not panic and must not mutate the finalized value.
         parser.push(b"data: {\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":200}}\n");
         assert_eq!(parser.finish(), first);
         assert_eq!(parser.usage(), first);

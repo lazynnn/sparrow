@@ -1,8 +1,5 @@
-//! Real-HTTP integration tests for the pass-through proxy.
-//!
-//! Every test runs a mock upstream and the proxy on ephemeral loopback ports,
-//! drives them with `reqwest`, and inspects traces persisted to a temporary
-//! SQLite store. No test touches the network or leaves files behind.
+//! Hermetic real-HTTP tests: mock upstreams and the proxy run on ephemeral
+//! loopback ports, and traces are asserted through a temporary SQLite store.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -25,10 +22,6 @@ use sparrow::config::{Config, RouteConfig, StorageConfig, UpstreamProxyConfig};
 use sparrow::proxy::{self, AppState, TraceEvent, TraceEventKind};
 use sparrow::storage::{Outcome, TraceDetail, TraceStore, TraceSummary};
 
-// ---------------------------------------------------------------------------
-// Mock upstream
-// ---------------------------------------------------------------------------
-
 #[derive(Clone)]
 enum MockBehavior {
     Json {
@@ -40,13 +33,12 @@ enum MockBehavior {
         chunks: Vec<Vec<u8>>,
         delay: Duration,
     },
-    /// Chunked body with a non-SSE content type (exercises the non-streaming
-    /// proxy path while still allowing delayed/multi-chunk bodies).
+    /// Non-SSE chunked body for the non-streaming proxy path.
     ChunkedJson {
         chunks: Vec<Vec<u8>>,
         delays: Vec<Duration>,
     },
-    /// SSE body with per-chunk delays (for idle/stall scenarios).
+    /// SSE body with per-chunk delays for idle/stall scenarios.
     SseDelays {
         chunks: Vec<Vec<u8>>,
         delays: Vec<Duration>,
@@ -196,10 +188,6 @@ fn captured_header<'a>(request: &'a CapturedRequest, name: &str) -> Option<&'a s
         .map(|(_, value)| value.as_str())
 }
 
-// ---------------------------------------------------------------------------
-// Proxy harness
-// ---------------------------------------------------------------------------
-
 struct ProxyEnv {
     addr: SocketAddr,
     db_path: std::path::PathBuf,
@@ -307,10 +295,6 @@ fn assert_throughput(trace: &TraceSummary) {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn non_streaming_chat_completion_rewrites_only_model() {
     let dir = tempfile::tempdir().unwrap();
@@ -367,7 +351,6 @@ async fn non_streaming_chat_completion_rewrites_only_model() {
     let response_bytes = response.bytes().await.unwrap();
     assert_eq!(response_bytes.as_ref(), upstream_body.as_slice());
 
-    // Bare alias: default route + alias rewrite.
     let first = captured.lock().unwrap()[0].clone();
     assert_eq!(first.method, "POST");
     assert_eq!(first.path, "/v1/chat/completions");
@@ -384,7 +367,6 @@ async fn non_streaming_chat_completion_rewrites_only_model() {
     );
     assert_eq!(captured_header(&first, "x-custom"), Some("kept"));
 
-    // `<route>/<alias>`: named route + alias rewrite.
     let response = client()
         .post(env.url("/v1/chat/completions"))
         .json(&serde_json::json!({"model": "other/deepseek", "messages": []}))
@@ -429,13 +411,12 @@ async fn non_streaming_chat_completion_rewrites_only_model() {
         Some(upstream_body.as_slice())
     );
     let request_headers = String::from_utf8_lossy(detail.request_headers.as_deref().unwrap());
-    assert!(request_headers.contains("authorization: Bearer client-token\r\n"));
+    assert!(request_headers.contains("authorization: [REDACTED]\r\n"));
+    assert!(!request_headers.contains("client-token"));
     let response_headers = String::from_utf8_lossy(detail.response_headers.as_deref().unwrap());
     assert!(response_headers.contains("x-mock: yes\r\n"));
     assert!(response_headers.contains("content-type: application/json\r\n"));
 
-    // /v1/models: default route exposes bare aliases, named routes expose
-    // `<route>/<alias>`.
     let models: serde_json::Value = client()
         .get(env.url("/v1/models"))
         .send()
@@ -640,7 +621,7 @@ async fn upstream_500_is_forwarded_exactly_and_traced_as_upstream_error() {
 #[tokio::test]
 async fn unreachable_upstream_returns_502_and_proxy_error_trace() {
     let dir = tempfile::tempdir().unwrap();
-    // Reserve a port, then close it so nothing is listening.
+    // Reserve and release a port so nothing is listening on it.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let closed_addr = listener.local_addr().unwrap();
     drop(listener);
@@ -755,7 +736,6 @@ async fn client_disconnect_mid_stream_records_one_cancelled_trace() {
     let first = stream.next().await.expect("first chunk").expect("chunk ok");
     assert!(!first.is_empty());
 
-    // Abort the client side mid-stream.
     drop(stream);
     drop(http);
 
@@ -780,7 +760,7 @@ async fn client_disconnect_mid_stream_records_one_cancelled_trace() {
         "client cancelled before the stream ended"
     );
 
-    // Exactly one trace: the cancel path and the normal path are exclusive.
+    // Cancel and normal completion must be mutually exclusive.
     sleep(Duration::from_millis(500)).await;
     let traces = store.list_traces(100).await.unwrap();
     assert_eq!(traces.len(), 1, "no second trace may be written");
@@ -889,10 +869,6 @@ async fn catch_all_v1_path_preserves_method_path_and_query() {
     assert_eq!(trace.outcome, Outcome::Ok);
 }
 
-// ---------------------------------------------------------------------------
-// Regression tests: body-phase timeout classification and non-stream TTFB
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn non_streaming_ttfb_is_measured_at_first_body_chunk() {
     let dir = tempfile::tempdir().unwrap();
@@ -997,8 +973,7 @@ async fn long_sse_stream_is_not_truncated_by_request_timeout() {
         .map(|i| format!("data: {{\"i\":{i}}}\n\n").into_bytes())
         .collect();
     let expected: Vec<u8> = chunks.concat();
-    // 8 * 200ms = 1.6s total, with 200ms gaps, deliberately longer than
-    // request_timeout_secs = 1 while every gap stays below it.
+    // 8 * 200ms = 1.6s total: longer than the timeout, gaps shorter.
     let (mock_addr, _captured) = start_mock(MockBehavior::Sse {
         chunks,
         delay: Duration::from_millis(200),
@@ -1074,8 +1049,7 @@ async fn sse_mid_stream_idle_timeout_ends_stream_and_traces_timeout() {
         .await
         .expect("streaming request");
     assert_eq!(response.status(), reqwest::StatusCode::OK);
-    // The idle timeout ends the stream cleanly, so the client sees the partial
-    // body rather than a decode error.
+    // Idle timeout ends the stream cleanly with the partial body.
     let body = response.bytes().await.expect("partial stream body");
     assert_eq!(body.as_ref(), partial.as_slice());
     assert!(partial.len() < full_stream.len());
@@ -1090,7 +1064,138 @@ async fn sse_mid_stream_idle_timeout_ends_stream_and_traces_timeout() {
     let detail = trace_detail(&store, &trace.id).await;
     assert_eq!(detail.response_body.as_deref(), Some(partial.as_slice()));
 
-    // Exactly one trace: the idle-timeout path disarms the cancel guard.
+    // The idle-timeout path must not also enqueue a cancelled trace.
     sleep(Duration::from_millis(500)).await;
     assert_eq!(store.list_traces(100).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn stored_request_headers_redact_credentials_while_forwarding_is_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mock_addr, captured) = start_mock(MockBehavior::Json {
+        status: 200,
+        headers: vec![("content-type".to_string(), "application/json".to_string())],
+        body: br#"{"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}}"#.to_vec(),
+    })
+    .await;
+    let base = format!("http://{mock_addr}/v1");
+    let cfg = config(
+        "secure",
+        30,
+        vec![
+            (
+                "secure",
+                route(&base, Some("sk-route-secret"), &[("qwen3", "qwen3-32b")]),
+            ),
+            ("open", route(&base, None, &[("qwen3", "qwen3-32b")])),
+        ],
+    );
+    let env = ProxyEnv::start(cfg, &dir).await;
+    let store = env.reader().await;
+    let http = client();
+
+    let response = http
+        .post(env.url("/v1/chat/completions"))
+        .header(AUTHORIZATION, "Bearer client-secret")
+        .header("x-api-key", "client-x-key")
+        .header("api-key", "client-api-key")
+        .json(&serde_json::json!({"model": "qwen3", "messages": []}))
+        .send()
+        .await
+        .expect("secure chat request");
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+
+    let response = http
+        .post(env.url("/v1/messages"))
+        .header(AUTHORIZATION, "Bearer messages-secret")
+        .header("x-api-key", "messages-x-key")
+        .json(&serde_json::json!({"model": "qwen3", "messages": []}))
+        .send()
+        .await
+        .expect("secure messages request");
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+
+    let response = http
+        .post(env.url("/v1/chat/completions"))
+        .header(AUTHORIZATION, "Bearer open-secret")
+        .header("x-api-key", "open-x-key")
+        .header("api-key", "open-api-key")
+        .json(&serde_json::json!({"model": "open/qwen3", "messages": []}))
+        .send()
+        .await
+        .expect("passthrough chat request");
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+
+    let caps = captured.lock().unwrap().clone();
+    assert_eq!(caps.len(), 3);
+    assert_eq!(
+        captured_header(&caps[0], "authorization"),
+        Some("Bearer sk-route-secret")
+    );
+    assert_eq!(captured_header(&caps[0], "x-api-key"), None);
+    assert_eq!(captured_header(&caps[0], "api-key"), Some("client-api-key"));
+    assert_eq!(
+        captured_header(&caps[1], "x-api-key"),
+        Some("sk-route-secret")
+    );
+    assert_eq!(captured_header(&caps[1], "authorization"), None);
+    assert_eq!(
+        captured_header(&caps[2], "authorization"),
+        Some("Bearer open-secret")
+    );
+    assert_eq!(captured_header(&caps[2], "x-api-key"), Some("open-x-key"));
+    assert_eq!(captured_header(&caps[2], "api-key"), Some("open-api-key"));
+
+    let traces = wait_for_traces(&store, 3).await;
+    let secure_chat = traces
+        .iter()
+        .find(|trace| trace.route_name == "secure" && trace.api_type == "chat_completions")
+        .expect("secure chat trace");
+    let secure_messages = traces
+        .iter()
+        .find(|trace| trace.route_name == "secure" && trace.api_type == "messages")
+        .expect("secure messages trace");
+    let open_chat = traces
+        .iter()
+        .find(|trace| trace.route_name == "open")
+        .expect("passthrough trace");
+
+    let stored = |detail: TraceDetail| {
+        String::from_utf8(detail.request_headers.expect("stored headers")).unwrap()
+    };
+
+    let text = stored(trace_detail(&store, &secure_chat.id).await);
+    for redacted in [
+        "authorization: [REDACTED]\r\n",
+        "x-api-key: [REDACTED]\r\n",
+        "api-key: [REDACTED]\r\n",
+    ] {
+        assert!(text.contains(redacted), "missing {redacted}: {text}");
+    }
+    for secret in [
+        "sk-route-secret",
+        "client-secret",
+        "client-x-key",
+        "client-api-key",
+    ] {
+        assert!(!text.contains(secret), "stored headers leaked {secret}");
+    }
+
+    let text = stored(trace_detail(&store, &secure_messages.id).await);
+    assert!(text.contains("x-api-key: [REDACTED]\r\n"));
+    for secret in ["sk-route-secret", "messages-secret", "messages-x-key"] {
+        assert!(!text.contains(secret), "stored headers leaked {secret}");
+    }
+
+    let text = stored(trace_detail(&store, &open_chat.id).await);
+    for redacted in [
+        "authorization: [REDACTED]\r\n",
+        "x-api-key: [REDACTED]\r\n",
+        "api-key: [REDACTED]\r\n",
+    ] {
+        assert!(text.contains(redacted), "missing {redacted}: {text}");
+    }
+    for secret in ["open-secret", "open-x-key", "open-api-key"] {
+        assert!(!text.contains(secret), "stored headers leaked {secret}");
+    }
 }

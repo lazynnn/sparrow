@@ -1,15 +1,7 @@
-//! Hot/cold SQLite trace storage with a dedicated background batch writer.
+//! Hot/cold SQLite trace storage.
 //!
-//! Design highlights (see `DESIGN.md` §5):
-//! - Hot `traces` table holds indexed metadata for fast queries.
-//! - Cold `trace_bodies` table holds full, zstd-compressed headers/bodies.
-//! - A dedicated OS thread owns the writer connection and consumes a bounded
-//!   `tokio::sync::mpsc` channel, committing batches in single transactions so
-//!   proxy handlers never block on the database.
-//! - Queries open their own short-lived connection per call (rusqlite
-//!   `Connection` is `Send` but not `Sync`), which is safe thanks to WAL mode.
-//! - A periodic pruner enforces the retention window and relies on
-//!   `ON DELETE CASCADE` to remove cold rows.
+//! A dedicated writer thread batches metadata and zstd-compressed payloads in
+//! single transactions; reads use short-lived WAL connections.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -38,10 +30,6 @@ const HOT_COLUMNS: &str = "id, created_at, route_name, api_type, path, model, \
      status_code, outcome, error, is_stream, duration_ms, ttfb_ms, \
      prompt_tokens, completion_tokens, total_tokens, throughput_tps, cost";
 
-// ---------------------------------------------------------------------------
-// Errors
-// ---------------------------------------------------------------------------
-
 /// Errors produced by trace storage.
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -67,10 +55,6 @@ pub enum StorageError {
     #[error("background task join error: {0}")]
     Join(String),
 }
-
-// ---------------------------------------------------------------------------
-// Outcome
-// ---------------------------------------------------------------------------
 
 /// Terminal outcome of a proxied request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -121,43 +105,30 @@ impl std::fmt::Display for Outcome {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Records
-// ---------------------------------------------------------------------------
-
-/// A single trace to be persisted. The caller supplies `id` (UUID v4) and
-/// `created_at` (Unix epoch milliseconds).
+/// One trace to persist; `id` and `created_at` are caller-supplied.
 #[derive(Debug, Clone, Default)]
 pub struct TraceRecord {
     /// Caller-supplied UUID (primary key).
     pub id: String,
     /// Creation time in Unix epoch milliseconds.
     pub created_at: i64,
-    /// Route that handled the request.
     pub route_name: String,
     /// Derived API type (`chat_completions`, `responses`, ...).
     pub api_type: String,
-    /// Request path.
     pub path: String,
     /// Resolved upstream model.
     pub model: String,
     /// Upstream HTTP status, when one was received.
     pub status_code: Option<i64>,
-    /// Terminal outcome.
     pub outcome: Outcome,
-    /// Error message, if any.
     pub error: Option<String>,
-    /// Whether the response was streamed.
     pub is_stream: bool,
     /// Total request duration in milliseconds.
     pub duration_ms: f64,
     /// Time to first byte in milliseconds.
     pub ttfb_ms: Option<f64>,
-    /// Prompt token count.
     pub prompt_tokens: i64,
-    /// Completion token count.
     pub completion_tokens: i64,
-    /// Total token count.
     pub total_tokens: i64,
     /// Output tokens per second.
     pub throughput_tps: f64,
@@ -187,35 +158,24 @@ impl TraceRecord {
 /// Hydrated hot metadata returned by list/detail queries.
 #[derive(Debug, Clone, Serialize)]
 pub struct TraceSummary {
-    /// Trace UUID.
     pub id: String,
     /// Creation time in Unix epoch milliseconds.
     pub created_at: i64,
-    /// Route that handled the request.
     pub route_name: String,
-    /// Derived API type.
     pub api_type: String,
-    /// Request path.
     pub path: String,
     /// Resolved upstream model.
     pub model: String,
-    /// Upstream HTTP status.
     pub status_code: Option<i64>,
-    /// Terminal outcome.
     pub outcome: Outcome,
-    /// Error message.
     pub error: Option<String>,
-    /// Whether the response was streamed.
     pub is_stream: bool,
     /// Total duration in milliseconds.
     pub duration_ms: f64,
     /// Time to first byte in milliseconds.
     pub ttfb_ms: Option<f64>,
-    /// Prompt token count.
     pub prompt_tokens: i64,
-    /// Completion token count.
     pub completion_tokens: i64,
-    /// Total token count.
     pub total_tokens: i64,
     /// Output tokens per second.
     pub throughput_tps: f64,
@@ -226,7 +186,6 @@ pub struct TraceSummary {
 /// A trace summary plus decompressed cold payloads.
 #[derive(Debug, Clone, Serialize)]
 pub struct TraceDetail {
-    /// Hot metadata.
     pub summary: TraceSummary,
     /// Decompressed request headers.
     pub request_headers: Option<Vec<u8>>,
@@ -241,7 +200,6 @@ pub struct TraceDetail {
 /// Simple aggregate statistics for `/_api/stats`.
 #[derive(Debug, Clone, Serialize)]
 pub struct StorageStats {
-    /// Number of retained traces.
     pub total_traces: u64,
     /// Oldest retained `created_at`, if any.
     pub oldest_created_at: Option<i64>,
@@ -251,28 +209,18 @@ pub struct StorageStats {
     pub total_cost: f64,
 }
 
-/// Exact-match filters for trace listing. Each field is optional; `None` (or
-/// an empty string, which is canonicalized to `None`) means "no constraint".
+/// Exact-match filters; `None` or an empty string means no constraint.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TraceFilter {
-    /// Restrict to one route name.
     pub route_name: Option<String>,
-    /// Restrict to one derived API type.
     pub api_type: Option<String>,
-    /// Restrict to one resolved model.
     pub model: Option<String>,
-    /// Restrict to one terminal outcome.
     pub outcome: Option<Outcome>,
 }
-
-// ---------------------------------------------------------------------------
-// Options
-// ---------------------------------------------------------------------------
 
 /// Tunables for opening a [`TraceStore`].
 #[derive(Debug, Clone)]
 pub struct StorageOptions {
-    /// SQLite database file path.
     pub path: PathBuf,
     /// Retention window in days. `0` disables pruning.
     pub retention_days: u32,
@@ -299,13 +247,7 @@ impl Default for StorageOptions {
     }
 }
 
-// ---------------------------------------------------------------------------
-// zstd helpers
-// ---------------------------------------------------------------------------
-
-/// Compress bytes with zstd. Compression is effectively infallible for
-/// in-memory slices; on the improbable error path an empty blob is returned
-/// and the failure is logged (callers still see the trace, just without body).
+/// Compress bytes with zstd; logs and returns an empty blob on failure.
 pub fn compress(data: &[u8]) -> Vec<u8> {
     match zstd::bulk::compress(data, COMPRESSION_LEVEL) {
         Ok(compressed) => compressed,
@@ -320,10 +262,6 @@ pub fn compress(data: &[u8]) -> Vec<u8> {
 pub fn decompress(data: &[u8]) -> Result<Vec<u8>, StorageError> {
     zstd::stream::decode_all(data).map_err(|err| StorageError::Zstd(err.to_string()))
 }
-
-// ---------------------------------------------------------------------------
-// Store internals
-// ---------------------------------------------------------------------------
 
 /// Messages consumed by the dedicated writer thread.
 enum WriterMsg {
@@ -350,11 +288,9 @@ impl std::fmt::Debug for TraceStore {
 }
 
 impl std::ops::Drop for TraceStore {
+    /// Drains and joins the writer so dropping without `shutdown()` cannot
+    /// silently lose queued traces; the wait is bounded.
     fn drop(&mut self) {
-        // Best-effort graceful teardown: stop the pruner, close the writer
-        // channel so the writer drains its queue and commits a final batch,
-        // then join it with a bounded wait. This prevents silent record loss
-        // when a caller forgets to call `shutdown()`.
         self.stop.store(true, Ordering::SeqCst);
 
         if let Some(handle) = self.pruner.take() {
@@ -362,8 +298,6 @@ impl std::ops::Drop for TraceStore {
         }
 
         if let Some(handle) = self.writer.take() {
-            // Replace the live sender with one whose receiver is already gone,
-            // then drop it so the writer sees `Disconnected` and drains.
             let (dead_tx, dead_rx) = mpsc::channel(1);
             drop(dead_rx);
             let live_tx = std::mem::replace(&mut self.tx, dead_tx);
@@ -374,9 +308,7 @@ impl std::ops::Drop for TraceStore {
     }
 }
 
-/// Wait up to `timeout` for the writer thread to finish, then detach if it is
-/// still busy. Records already committed are safe; a slow disk must not hang
-/// process teardown forever.
+/// Wait up to `timeout` for the writer to finish, then detach.
 fn join_writer_bounded(handle: std::thread::JoinHandle<()>, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     while !handle.is_finished() {
@@ -403,6 +335,8 @@ impl TraceStore {
     }
 
     /// Open (creating if necessary) a store with explicit options.
+    ///
+    /// The writer connection opens before the thread spawns so setup errors surface here.
     pub async fn open_with_options(opts: StorageOptions) -> Result<TraceStore, StorageError> {
         if let Some(parent) = opts.path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -410,8 +344,6 @@ impl TraceStore {
             }
         }
 
-        // The writer connection is created here so schema/setup errors surface
-        // synchronously, then moved onto the dedicated writer thread.
         let conn = open_conn(&opts.path)?;
         init_schema(&conn)?;
 
@@ -475,9 +407,7 @@ impl TraceStore {
     }
 
     /// Delete traces older than `retention_days` and return the row count.
-    ///
-    /// `0` is treated as "delete nothing" so a misconfiguration can never
-    /// wipe the store. Cold rows are removed via `ON DELETE CASCADE`.
+    /// `0` deletes nothing; cold rows cascade.
     pub async fn prune_now(&self, retention_days: u32) -> Result<u64, StorageError> {
         let path = self.path.clone();
         tokio::task::spawn_blocking(move || {
@@ -522,10 +452,8 @@ impl TraceStore {
         .map_err(join_error)?
     }
 
-    /// List traces matching all provided filters, newest first.
-    ///
-    /// Ordering is `created_at DESC, id DESC` for deterministic ties.
-    /// `limit == 0` returns no rows; `offset` is a plain SQL OFFSET.
+    /// List matching traces newest first (`created_at DESC, id DESC`);
+    /// `limit == 0` returns no rows and `offset` is a SQL OFFSET.
     pub async fn list_traces_filtered(
         &self,
         filter: &TraceFilter,
@@ -541,8 +469,7 @@ impl TraceStore {
         .map_err(join_error)?
     }
 
-    /// Count traces matching all provided filters (same semantics as
-    /// [`TraceStore::list_traces_filtered`]).
+    /// Count traces matching the same filters as [`TraceStore::list_traces_filtered`].
     pub async fn count_filtered(&self, filter: &TraceFilter) -> Result<u64, StorageError> {
         let path = self.path.clone();
         let filter = filter.clone();
@@ -552,15 +479,11 @@ impl TraceStore {
     }
 
     /// Delete every trace (cold bodies cascade) and return the deleted count.
-    ///
-    /// Runs on its own connection with the standard busy timeout, so it is
-    /// safe alongside the background writer/pruner. The DELETE is committed
-    /// before this call returns; it is idempotent (0 on an empty store).
+    /// Idempotent and safe alongside the background writer/pruner.
     pub async fn delete_all(&self) -> Result<u64, StorageError> {
         let path = self.path.clone();
         tokio::task::spawn_blocking(move || {
             let conn = open_conn(&path)?;
-            // `foreign_keys = ON` (set by `open_conn`) cascades to trace_bodies.
             let deleted = conn.execute("DELETE FROM traces", [])?;
             Ok(deleted as u64)
         })
@@ -617,21 +540,20 @@ impl TraceStore {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Connection / schema setup
-// ---------------------------------------------------------------------------
-
+/// Opens a short-lived connection: `Connection` is `Send` but not `Sync`, and
+/// WAL allows concurrent readers.
 fn open_conn(path: &Path) -> Result<Connection, StorageError> {
     let conn = Connection::open(path)?;
     configure_conn(&conn)?;
     Ok(conn)
 }
 
+/// Applies the per-connection pragmas; `foreign_keys` is per-connection, so
+/// every connection must enable it for cascades to fire.
 fn configure_conn(conn: &Connection) -> Result<(), StorageError> {
     conn.busy_timeout(BUSY_TIMEOUT)?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
-    // `foreign_keys` is per-connection; enable it everywhere so cascades fire.
     conn.pragma_update(None, "foreign_keys", true)?;
     Ok(())
 }
@@ -689,10 +611,6 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-// ---------------------------------------------------------------------------
-// Writer thread
-// ---------------------------------------------------------------------------
-
 const HOT_INSERT: &str = "INSERT INTO traces (
      id, created_at, route_name, api_type, path, model,
      status_code, outcome, error, is_stream, duration_ms, ttfb_ms,
@@ -706,8 +624,7 @@ const COLD_INSERT: &str = "INSERT INTO trace_bodies (
      request_body_zstd, response_body_zstd
  ) VALUES (?1, ?2, ?3, ?4, ?5)";
 
-/// Dedicated writer thread body. Runs until the channel closes or a
-/// `Shutdown` message arrives, always committing the final batch.
+/// Writer thread body; commits the final batch on close or shutdown.
 fn writer_loop(
     mut conn: Connection,
     mut rx: mpsc::Receiver<WriterMsg>,
@@ -718,7 +635,6 @@ fn writer_loop(
 
     loop {
         let Some(msg) = rx.blocking_recv() else {
-            // Sender dropped (including store drop): drain what we have.
             commit_or_log(&mut conn, &mut batch);
             return;
         };
@@ -728,8 +644,6 @@ fn writer_loop(
                 batch.push(*rec);
                 let started = Instant::now();
 
-                // Drain until the batch is full, a control message arrives,
-                // the flush interval elapses, or the channel closes.
                 loop {
                     if batch.len() >= batch_size {
                         commit_or_log(&mut conn, &mut batch);
@@ -781,8 +695,7 @@ fn commit_or_log(conn: &mut Connection, batch: &mut Vec<TraceRecord>) {
     }
 }
 
-/// Commit one batch in a single transaction. The batch is always cleared
-/// afterwards (on error, to avoid unbounded retry memory).
+/// Commit one batch in one transaction, clearing it even on error.
 fn commit(conn: &mut Connection, batch: &mut Vec<TraceRecord>) -> Result<(), StorageError> {
     if batch.is_empty() {
         return Ok(());
@@ -837,10 +750,8 @@ fn write_batch(conn: &mut Connection, batch: &[TraceRecord]) -> Result<(), Stora
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Pruner
-// ---------------------------------------------------------------------------
-
+/// Spawns the periodic pruner; its first tick waits one full interval so a
+/// freshly opened store does not race initial writes against a prune.
 fn spawn_pruner(
     path: PathBuf,
     retention_days: u32,
@@ -849,8 +760,6 @@ fn spawn_pruner(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let period = Duration::from_secs(interval_secs.max(1));
-        // First tick after one full period, never immediately, so freshly
-        // opened stores do not race their first writes against a prune.
         let start = tokio::time::Instant::now() + period;
         let mut interval = tokio::time::interval_at(start, period);
 
@@ -880,8 +789,7 @@ fn spawn_pruner(
     })
 }
 
-/// Delete rows older than the retention window. `retention_days == 0` is a
-/// no-op so a zero value can never erase the database.
+/// Delete rows past retention; `0` is a no-op.
 fn prune_conn(conn: &Connection, retention_days: u32) -> Result<u64, StorageError> {
     if retention_days == 0 {
         return Ok(0);
@@ -891,12 +799,7 @@ fn prune_conn(conn: &Connection, retention_days: u32) -> Result<u64, StorageErro
     Ok(deleted as u64)
 }
 
-// ---------------------------------------------------------------------------
-// Read paths (each call opens its own short-lived connection)
-// ---------------------------------------------------------------------------
-
-/// Intermediate row with the outcome still stored as text, converted after the
-/// rusqlite closure (which can only return `rusqlite::Error`).
+/// Row with the outcome as text, converted after the rusqlite closure.
 struct SummaryRaw {
     id: String,
     created_at: i64,
@@ -1059,8 +962,7 @@ fn count_filtered_blocking(path: &Path, filter: &TraceFilter) -> Result<u64, Sto
     Ok(count as u64)
 }
 
-/// Build the shared `WHERE` clause for filtered list/count queries. Values are
-/// always bound as parameters; empty strings are canonicalized to `None`.
+/// Shared `WHERE` builder; all values are bound, empty strings ignored.
 fn build_filter(filter: &TraceFilter) -> (String, Vec<Value>) {
     let mut clauses: Vec<String> = Vec::new();
     let mut values: Vec<Value> = Vec::new();
@@ -1119,10 +1021,6 @@ fn stats_blocking(path: &Path) -> Result<StorageStats, StorageError> {
     })
 }
 
-// ---------------------------------------------------------------------------
-// Test-only raw access helpers
-// ---------------------------------------------------------------------------
-
 #[cfg(test)]
 fn raw_request_body(path: &Path, id: &str) -> Option<Vec<u8>> {
     let conn = open_conn(path).ok()?;
@@ -1143,10 +1041,6 @@ fn body_row_count(path: &Path) -> i64 {
     conn.query_row("SELECT COUNT(*) FROM trace_bodies", [], |row| row.get(0))
         .expect("count trace_bodies")
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -1315,11 +1209,9 @@ mod tests {
         store.enqueue_wait(fresh).await.unwrap();
         store.flush().await.unwrap();
 
-        // Fresh rows survive a 15-day prune.
         assert_eq!(store.prune_now(15).await.unwrap(), 0);
         assert!(store.get_trace("fresh").await.unwrap().is_some());
 
-        // A 16-day-old row and its cold body are removed.
         let old_id = "old";
         let old = TraceRecord {
             id: old_id.to_string(),
@@ -1361,8 +1253,7 @@ mod tests {
         };
         let store = TraceStore::open_with_options(opts).await.unwrap();
 
-        // Occupy the writer with a large, poorly compressible body so the
-        // capacity-1 channel deterministically fills while it is busy.
+        // Block the writer so the capacity-1 channel fills deterministically.
         let mut big = vec![0u8; 4 * 1024 * 1024];
         let mut x: u32 = 0x1234_5678;
         for byte in big.iter_mut() {
@@ -1465,7 +1356,6 @@ mod tests {
                 rec.request_body = Some(vec![0u8; 1024]);
                 store.enqueue(rec).unwrap();
             }
-            // Drop without shutdown: the channel close must drain + commit.
             drop(store);
         }
 
@@ -1489,7 +1379,6 @@ mod tests {
         store
             .enqueue(TraceRecord::new("pending", now_ms()))
             .unwrap();
-        // No explicit flush: shutdown must flush everything.
         store.shutdown().await.unwrap();
 
         let conn = open_conn(&path).unwrap();
@@ -1795,10 +1684,8 @@ mod tests {
         assert_eq!(body_row_count(&path), 0);
         assert!(store.get_trace("del-0").await.unwrap().is_none());
 
-        // Idempotent on an empty store.
         assert_eq!(store.delete_all().await.unwrap(), 0);
 
-        // The writer remains usable after a bulk delete.
         store
             .enqueue_wait(filtered_record(
                 "after-delete",
