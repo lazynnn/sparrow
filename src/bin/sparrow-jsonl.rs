@@ -189,7 +189,8 @@ impl SparrowJsonlApp {
                 cx.background_executor()
                     .timer(Duration::from_millis(50))
                     .await;
-                let done = doc.progress().is_complete;
+                let prog = doc.progress();
+                let done = prog.is_complete || prog.cancelled || doc.error().is_some();
                 let updated = this.update(cx, |this, cx| {
                     if let Some(tv) = &this.tree_view {
                         tv.update(cx, |_view, cx| cx.notify());
@@ -627,7 +628,7 @@ impl SparrowJsonlApp {
                 } else {
                     format!("{} lines", format_count(count))
                 };
-                let idx_str = if !prog.is_complete {
+                let idx_str = if !prog.is_complete && !prog.cancelled && d.error().is_none() {
                     Some(format!("Indexing {:.0}%…", prog.fraction() * 100.0))
                 } else {
                     None

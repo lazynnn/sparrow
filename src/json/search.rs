@@ -247,7 +247,10 @@ where
                     break;
                 }
                 let abs_offset = offset + match_start as u64;
-                let line_index = doc.line_for_offset(abs_offset).unwrap_or(0);
+                let Some(line_index) = resolve_line_for_offset(doc, abs_offset, cancel) else {
+                    stopped_early = true;
+                    break;
+                };
                 let snippet = if snippet_chars > 0 {
                     extract_match_snippet(source, abs_offset, needle.len(), snippet_chars)
                 } else {
@@ -393,7 +396,10 @@ where
                 && chunk[match_start..match_end].eq_ignore_ascii_case(&needle_lower)
             {
                 let abs_offset = offset + match_start as u64;
-                let line_index = doc.line_for_offset(abs_offset).unwrap_or(0);
+                let Some(line_index) = resolve_line_for_offset(doc, abs_offset, cancel) else {
+                    stopped_early = true;
+                    break;
+                };
                 let snippet = if snippet_chars > 0 {
                     extract_match_snippet(source, abs_offset, needle_lower.len(), snippet_chars)
                 } else {
@@ -494,7 +500,11 @@ where
     let mut offset = 0u64;
     let mut stopped_early = false;
     let mut reached_max = false;
-    let mut file_buf = vec![0u8; SEARCH_CHUNK_BYTES + overlap_bytes + 8];
+    let mut file_buf = if source.as_bytes().is_some() {
+        Vec::new()
+    } else {
+        vec![0u8; SEARCH_CHUNK_BYTES + overlap_bytes + 8]
+    };
 
     while offset < total_bytes {
         if cancel.load(Ordering::Relaxed) {
@@ -520,17 +530,51 @@ where
             snap_to_utf8_boundary(raw_chunk, step_raw.min(raw_chunk.len())).max(1)
         };
 
-        // Lowercase chunk while building a byte-index mapping back to original bytes.
-        let text = String::from_utf8_lossy(raw_chunk);
-        let mut lower_buf = String::with_capacity(text.len());
-        let mut orig_offsets: Vec<usize> = Vec::with_capacity(text.len() + 1);
-        for (orig_byte_idx, ch) in text.char_indices() {
-            for lc in ch.to_lowercase() {
-                let before = lower_buf.len();
-                lower_buf.push(lc);
-                let after = lower_buf.len();
-                for _ in before..after {
-                    orig_offsets.push(orig_byte_idx);
+        // Lowercase chunk while mapping every lowered byte back to its exact
+        // byte index in `raw_chunk` (avoiding `+2` drift from `from_utf8_lossy`
+        // replacing single invalid bytes with 3-byte U+FFFD).
+        let mut lower_buf = String::with_capacity(raw_chunk.len());
+        let mut orig_offsets: Vec<usize> = Vec::with_capacity(raw_chunk.len() + 1);
+        let mut raw_pos = 0usize;
+        while raw_pos < raw_chunk.len() {
+            match std::str::from_utf8(&raw_chunk[raw_pos..]) {
+                Ok(valid) => {
+                    for (rel_idx, ch) in valid.char_indices() {
+                        let orig_byte_idx = raw_pos + rel_idx;
+                        for lc in ch.to_lowercase() {
+                            let before = lower_buf.len();
+                            lower_buf.push(lc);
+                            for _ in before..lower_buf.len() {
+                                orig_offsets.push(orig_byte_idx);
+                            }
+                        }
+                    }
+                    break;
+                }
+                Err(err) => {
+                    let valid_len = err.valid_up_to();
+                    if valid_len > 0 {
+                        let valid = std::str::from_utf8(&raw_chunk[raw_pos..raw_pos + valid_len])
+                            .expect("valid_up_to guarantees valid UTF-8");
+                        for (rel_idx, ch) in valid.char_indices() {
+                            let orig_byte_idx = raw_pos + rel_idx;
+                            for lc in ch.to_lowercase() {
+                                let before = lower_buf.len();
+                                lower_buf.push(lc);
+                                for _ in before..lower_buf.len() {
+                                    orig_offsets.push(orig_byte_idx);
+                                }
+                            }
+                        }
+                        raw_pos += valid_len;
+                    }
+                    let invalid_len = err.error_len().unwrap_or(raw_chunk.len() - raw_pos).max(1);
+                    let before = lower_buf.len();
+                    lower_buf.push('\u{FFFD}');
+                    for _ in before..lower_buf.len() {
+                        orig_offsets.push(raw_pos);
+                    }
+                    raw_pos += invalid_len;
                 }
             }
         }
@@ -554,7 +598,10 @@ where
                 .unwrap_or(raw_chunk.len());
             let byte_len = orig_end.saturating_sub(orig_start).max(1);
             let abs_offset = offset + orig_start as u64;
-            let line_index = doc.line_for_offset(abs_offset).unwrap_or(0);
+            let Some(line_index) = resolve_line_for_offset(doc, abs_offset, cancel) else {
+                stopped_early = true;
+                break;
+            };
             let snippet = if snippet_chars > 0 {
                 extract_match_snippet(source, abs_offset, byte_len, snippet_chars)
             } else {
@@ -601,6 +648,19 @@ where
             break;
         }
         offset += step as u64;
+        if batch.is_empty() && offset < total_bytes {
+            let progress = SearchProgress {
+                scanned_bytes: offset,
+                total_bytes,
+                total_matches,
+                is_complete: false,
+                cancelled: false,
+            };
+            if !on_event(SearchEvent::Progress(progress)) {
+                stopped_early = true;
+                break;
+            }
+        }
     }
 
     finalize_search(
@@ -612,6 +672,29 @@ where
         reached_max,
         on_event,
     )
+}
+
+/// Resolves `abs_offset` to its 0-based line index, waiting briefly if
+/// background indexing has not yet reached `abs_offset`. Returns `None` only
+/// when `cancel` is set while waiting.
+fn resolve_line_for_offset(
+    doc: &JsonDocument,
+    abs_offset: u64,
+    cancel: &AtomicBool,
+) -> Option<usize> {
+    loop {
+        if let Some(line) = doc.line_for_offset(abs_offset) {
+            return Some(line);
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let prog = doc.progress();
+        if prog.is_complete || prog.cancelled || doc.error().is_some() {
+            return Some(doc.line_count().saturating_sub(1));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
 }
 
 fn finalize_search<F>(
@@ -861,5 +944,41 @@ mod tests {
         .unwrap();
         assert!(prog2.cancelled);
         assert_eq!(early.len(), 10);
+    }
+
+    #[test]
+    fn unicode_case_insensitive_preserves_exact_offsets_after_invalid_utf8() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"{\"bad\":\"");
+        raw.extend_from_slice(&[0xff, 0xfe, 0x80]); // 3 invalid UTF-8 bytes
+        raw.extend_from_slice(b"\"}\n{\"title\":\"");
+        let expected_offset = raw.len() as u64;
+        let expected_needle = "CAFÉ".as_bytes();
+        raw.extend_from_slice(expected_needle);
+        raw.extend_from_slice(b"\"}\n");
+
+        let doc = JsonDocument::open_sync(ByteSource::from_vec(raw), DocumentMode::Jsonl).unwrap();
+        let mut matches = Vec::new();
+        search_with_callback(
+            &doc,
+            "café",
+            SearchOptions {
+                case_sensitive: false,
+                ..Default::default()
+            },
+            Arc::new(AtomicBool::new(false)),
+            |ev| {
+                if let SearchEvent::Batch { matches: batch, .. } = ev {
+                    matches.extend(batch);
+                }
+                true
+            },
+        )
+        .unwrap();
+
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].line_index, 1);
+        assert_eq!(matches[0].byte_offset, expected_offset);
+        assert_eq!(matches[0].byte_len, expected_needle.len());
     }
 }

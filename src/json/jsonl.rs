@@ -409,10 +409,15 @@ impl JsonDocument {
     /// Maps a `byte_offset` in the underlying [`ByteSource`] to its 0-based
     /// line/record index via binary search (`O(log N)`).
     ///
-    /// Returns `None` if no lines are indexed.
+    /// Returns `None` if no lines are indexed or if `byte_offset` lies in the
+    /// still-unindexed tail while background indexing is in progress.
     pub fn line_for_offset(&self, byte_offset: u64) -> Option<usize> {
         let guard = self.inner.index.read().ok()?;
         if guard.starts.is_empty() {
+            return None;
+        }
+        let is_complete = self.inner.is_complete.load(Ordering::Acquire);
+        if !is_complete && byte_offset >= guard.committed_end {
             return None;
         }
         let pos = guard.starts.partition_point(|&s| s <= byte_offset);
