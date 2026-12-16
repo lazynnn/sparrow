@@ -1,3 +1,8 @@
+#![cfg_attr(
+    all(not(debug_assertions), target_os = "windows"),
+    windows_subsystem = "windows"
+)]
+
 //! Standalone native GPUI desktop JSONL / JSON viewer (`sparrow-jsonl`).
 //!
 //! Opens multi-GB JSONL and large single-JSON files instantaneously via mmap +
@@ -1771,7 +1776,16 @@ fn parse_input_path(raw: &str) -> Option<PathBuf> {
 
     if let Some(uri_rest) = unquoted.strip_prefix("file://") {
         let path_part = uri_rest.strip_prefix("localhost").unwrap_or(uri_rest);
-        let decoded = percent_decode(path_part);
+        let mut decoded = percent_decode(path_part);
+        // Strip leading `/` before a Windows drive letter (`file:///C:/...`).
+        let bytes = decoded.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0] == b'/'
+            && bytes[1].is_ascii_alphabetic()
+            && bytes[2] == b':'
+        {
+            decoded.remove(0);
+        }
         return if decoded.is_empty() {
             None
         } else {
@@ -1887,6 +1901,10 @@ mod tests {
         assert_eq!(
             parse_input_path("file:///tmp/my%20trace.jsonl"),
             Some(PathBuf::from("/tmp/my trace.jsonl"))
+        );
+        assert_eq!(
+            parse_input_path("file:///C:/Users/test/my%20log.jsonl"),
+            Some(PathBuf::from("C:/Users/test/my log.jsonl"))
         );
     }
 }

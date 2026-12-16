@@ -26,10 +26,13 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Run tests
-        run: cargo test --locked
+        run: cargo test --locked --features gui
 
-      - name: Build release binary
-        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+      - name: Build release binaries
+        shell: pwsh
+        run: |
+          cargo build --release --locked --bin sparrow --target x86_64-pc-windows-msvc
+          cargo build --release --locked --features gui --bin sparrow-jsonl --target x86_64-pc-windows-msvc
 
       - name: Stage Windows release files
         shell: pwsh
@@ -37,6 +40,7 @@ jobs:
           $stage = "dist/sparrow-windows-x86_64"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "target/x86_64-pc-windows-msvc/release/sparrow.exe" "$stage/"
+          Copy-Item "target/x86_64-pc-windows-msvc/release/sparrow-jsonl.exe" "$stage/"
           Copy-Item "sparrow.example.toml" "$stage/"
           Copy-Item "LICENSE" "$stage/"
 
