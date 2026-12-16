@@ -27,12 +27,13 @@ use sparrow::ui::{
 
 actions!(
     sparrow_jsonl,
-    [Quit, OpenFile, ToggleSearch, ToggleJump, CollapseAll]
+    [Quit, OpenFile, OpenPath, ToggleSearch, ToggleJump, CollapseAll]
 );
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveBar {
     None,
+    OpenPath,
     Jump,
     Search,
 }
@@ -43,9 +44,14 @@ struct SparrowJsonlApp {
     file_path: Option<PathBuf>,
     tree_view: Option<Entity<JsonTreeView>>,
     open_error: Option<String>,
+    picker_pending: bool,
     index_poll_task: Option<Task<()>>,
 
     active_bar: ActiveBar,
+
+    path_input: String,
+    path_select_all: bool,
+    path_focus: FocusHandle,
 
     jump_input: String,
     jump_select_all: bool,
@@ -71,6 +77,7 @@ impl SparrowJsonlApp {
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
+        let path_focus = cx.focus_handle();
         let jump_focus = cx.focus_handle();
         let search_focus = cx.focus_handle();
 
@@ -80,8 +87,12 @@ impl SparrowJsonlApp {
             file_path: None,
             tree_view: None,
             open_error: None,
+            picker_pending: false,
             index_poll_task: None,
             active_bar: ActiveBar::None,
+            path_input: String::new(),
+            path_select_all: false,
+            path_focus,
             jump_input: String::new(),
             jump_select_all: false,
             jump_error: None,
@@ -208,26 +219,191 @@ impl SparrowJsonlApp {
     }
 
     fn prompt_open_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picker_pending {
+            return;
+        }
+        self.picker_pending = true;
+        self.open_error = None;
+        cx.notify();
+
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Open JSONL or JSON file".into()),
+            prompt: Some("Open".into()),
         });
 
         cx.spawn_in(
             window,
             async move |this: WeakEntity<Self>, cx: &mut AsyncWindowContext| {
-                if let Ok(Ok(Some(paths))) = rx.await {
-                    if let Some(path) = paths.into_iter().next() {
-                        let _ = this.update_in(cx, |this, window, cx| {
-                            this.open_file(path, window, cx);
-                        });
-                    }
+                enum PickerOutcome {
+                    Selected(PathBuf),
+                    Cancelled,
+                    Failed(String),
                 }
+
+                let portal_outcome = match rx.await {
+                    Ok(Ok(Some(paths))) => match paths.into_iter().next() {
+                        Some(path) => PickerOutcome::Selected(path),
+                        None => PickerOutcome::Cancelled,
+                    },
+                    Ok(Ok(None)) => PickerOutcome::Cancelled,
+                    Ok(Err(err)) => PickerOutcome::Failed(err.to_string()),
+                    Err(_) => {
+                        PickerOutcome::Failed("system file picker channel closed".to_string())
+                    }
+                };
+
+                let final_outcome = match portal_outcome {
+                    PickerOutcome::Failed(portal_err) => {
+                        #[cfg(target_os = "linux")]
+                        {
+                            let fallback = cx
+                                .background_executor()
+                                .spawn(async move { try_linux_cli_file_picker() })
+                                .await;
+                            match fallback {
+                                Some(Ok(Some(path))) => PickerOutcome::Selected(path),
+                                Some(Ok(None)) => PickerOutcome::Cancelled,
+                                _ => PickerOutcome::Failed(portal_err),
+                            }
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        {
+                            PickerOutcome::Failed(portal_err)
+                        }
+                    }
+                    other => other,
+                };
+
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.picker_pending = false;
+                    match final_outcome {
+                        PickerOutcome::Selected(path) => {
+                            this.open_file(path, window, cx);
+                        }
+                        PickerOutcome::Cancelled => {
+                            cx.notify();
+                        }
+                        PickerOutcome::Failed(err) => {
+                            eprintln!("sparrow-jsonl: file picker failed: {err}");
+                            this.open_error = Some(format!(
+                                "System file picker unavailable ({err}). Enter a file path below or drag & drop a file."
+                            ));
+                            this.open_path_bar(window, cx);
+                        }
+                    }
+                });
             },
         )
         .detach();
+    }
+
+    fn open_path_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_search();
+        if self.path_input.is_empty() {
+            if let Some(current) = &self.file_path {
+                self.path_input = current.display().to_string();
+            }
+        }
+        self.active_bar = ActiveBar::OpenPath;
+        self.path_select_all = !self.path_input.is_empty();
+        window.focus(&self.path_focus, cx);
+        cx.notify();
+    }
+
+    fn toggle_path_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_bar == ActiveBar::OpenPath {
+            self.close_active_bar(window, cx);
+        } else {
+            self.open_path_bar(window, cx);
+        }
+    }
+
+    fn submit_open_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match parse_input_path(&self.path_input) {
+            Some(path) => {
+                self.open_file(path, window, cx);
+            }
+            None => {
+                self.open_error = Some("Enter a file path to open.".to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    fn handle_path_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.as_str();
+        let mods = &event.keystroke.modifiers;
+        let secondary = mods.control || mods.platform;
+
+        if key == "escape" {
+            cx.stop_propagation();
+            self.close_active_bar(window, cx);
+            return;
+        }
+        if key == "enter" {
+            cx.stop_propagation();
+            self.submit_open_path(window, cx);
+            return;
+        }
+        if secondary && key.eq_ignore_ascii_case("a") {
+            cx.stop_propagation();
+            self.path_select_all = !self.path_input.is_empty();
+            cx.notify();
+            return;
+        }
+        if secondary && key.eq_ignore_ascii_case("u") {
+            cx.stop_propagation();
+            self.path_input.clear();
+            self.path_select_all = false;
+            cx.notify();
+            return;
+        }
+        if secondary && key.eq_ignore_ascii_case("v") {
+            cx.stop_propagation();
+            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                let single_line = text.lines().next().unwrap_or("").trim();
+                if self.path_select_all {
+                    self.path_input.clear();
+                    self.path_select_all = false;
+                }
+                self.path_input.push_str(single_line);
+                cx.notify();
+            }
+            return;
+        }
+        if key == "backspace" {
+            cx.stop_propagation();
+            if self.path_select_all {
+                self.path_input.clear();
+                self.path_select_all = false;
+            } else {
+                self.path_input.pop();
+            }
+            cx.notify();
+            return;
+        }
+
+        if !secondary && !mods.alt {
+            if let Some(ch_str) = event.keystroke.key_char.as_deref() {
+                let printable: String = ch_str.chars().filter(|c| !c.is_control()).collect();
+                if !printable.is_empty() {
+                    cx.stop_propagation();
+                    if self.path_select_all {
+                        self.path_input.clear();
+                        self.path_select_all = false;
+                    }
+                    self.path_input.push_str(&printable);
+                    cx.notify();
+                }
+            }
+        }
     }
 
     fn toggle_jump_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -731,7 +907,37 @@ impl SparrowJsonlApp {
                             .on_click(cx.listener(|this, _ev, window, cx| {
                                 this.prompt_open_file(window, cx);
                             }))
-                            .child("Open File"),
+                            .child(if self.picker_pending {
+                                "Opening…"
+                            } else {
+                                "Open File"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("toolbar-open-path-btn")
+                            .px(px(9.0))
+                            .py(px(4.0))
+                            .rounded(px(5.0))
+                            .cursor_pointer()
+                            .border_1()
+                            .border_color(if self.active_bar == ActiveBar::OpenPath {
+                                t.border_focus
+                            } else {
+                                t.border_default
+                            })
+                            .bg(if self.active_bar == ActiveBar::OpenPath {
+                                t.bg_button_accent
+                            } else {
+                                t.bg_button
+                            })
+                            .hover(|s| s.bg(t.bg_button_hover))
+                            .text_size(px(11.5))
+                            .text_color(t.text_primary)
+                            .on_click(cx.listener(|this, _ev, window, cx| {
+                                this.toggle_path_bar(window, cx);
+                            }))
+                            .child("Path (Ctrl+L)"),
                     )
                     .when(has_doc, |btns| {
                         let jump_active = self.active_bar == ActiveBar::Jump;
@@ -807,6 +1013,107 @@ impl SparrowJsonlApp {
                                 .child("Collapse All"),
                         )
                     }),
+            )
+    }
+
+    fn render_open_path_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+
+        div()
+            .id("open-path-bar")
+            .track_focus(&self.path_focus)
+            .on_key_down(cx.listener(Self::handle_path_key_down))
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py(px(6.0))
+            .bg(t.bg_elevated)
+            .border_b_1()
+            .border_color(t.border_default)
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.text_secondary)
+                    .child("File Path:"),
+            )
+            .child(
+                div()
+                    .id("open-path-input-box")
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(26.0))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .rounded(px(4.0))
+                    .bg(t.bg_input)
+                    .border_1()
+                    .border_color(t.border_focus)
+                    .font_family("monospace")
+                    .text_size(px(12.5))
+                    .overflow_hidden()
+                    .on_click(cx.listener(|this, _ev, window, cx| {
+                        window.focus(&this.path_focus, cx);
+                    }))
+                    .child(if self.path_input.is_empty() {
+                        div()
+                            .truncate()
+                            .text_color(t.text_muted)
+                            .child("/path/to/file.jsonl (Ctrl+V to paste, ~ supported)")
+                    } else {
+                        div()
+                            .truncate()
+                            .px(px(2.0))
+                            .rounded(px(2.0))
+                            .bg(if self.path_select_all {
+                                t.bg_button_accent
+                            } else {
+                                t.bg_input
+                            })
+                            .text_color(t.text_primary)
+                            .child(format!("{}|", self.path_input))
+                    }),
+            )
+            .child(
+                div()
+                    .id("open-path-go-btn")
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .rounded(px(4.0))
+                    .cursor_pointer()
+                    .bg(t.bg_button_accent)
+                    .hover(|s| s.bg(t.bg_button_accent_hover))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.text_primary)
+                    .on_click(cx.listener(|this, _ev, window, cx| {
+                        this.submit_open_path(window, cx);
+                    }))
+                    .child("Open"),
+            )
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(t.text_muted)
+                    .child("Enter to open · Esc to close"),
+            )
+            .child(
+                div()
+                    .id("open-path-close-btn")
+                    .px(px(7.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .cursor_pointer()
+                    .bg(t.bg_button)
+                    .hover(|s| s.bg(t.bg_button_hover))
+                    .text_size(px(12.0))
+                    .text_color(t.text_secondary)
+                    .on_click(cx.listener(|this, _ev, window, cx| {
+                        this.close_active_bar(window, cx);
+                    }))
+                    .child("×"),
             )
     }
 
@@ -1178,20 +1485,48 @@ impl SparrowJsonlApp {
                     .child(
                         div()
                             .mt_2()
-                            .id("empty-open-btn")
-                            .px(px(16.0))
-                            .py(px(8.0))
-                            .rounded(px(6.0))
-                            .cursor_pointer()
-                            .bg(t.bg_button_accent)
-                            .hover(|s| s.bg(t.bg_button_accent_hover))
-                            .text_size(px(13.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.text_primary)
-                            .on_click(cx.listener(|this, _ev, window, cx| {
-                                this.prompt_open_file(window, cx);
-                            }))
-                            .child("Open File…"),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("empty-open-btn")
+                                    .px(px(16.0))
+                                    .py(px(8.0))
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .bg(t.bg_button_accent)
+                                    .hover(|s| s.bg(t.bg_button_accent_hover))
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.text_primary)
+                                    .on_click(cx.listener(|this, _ev, window, cx| {
+                                        this.prompt_open_file(window, cx);
+                                    }))
+                                    .child(if self.picker_pending {
+                                        "Opening File Picker…"
+                                    } else {
+                                        "Open File…"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("empty-open-path-btn")
+                                    .px(px(14.0))
+                                    .py(px(8.0))
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .border_1()
+                                    .border_color(t.border_default)
+                                    .bg(t.bg_button)
+                                    .hover(|s| s.bg(t.bg_button_hover))
+                                    .text_size(px(13.0))
+                                    .text_color(t.text_primary)
+                                    .on_click(cx.listener(|this, _ev, window, cx| {
+                                        this.open_path_bar(window, cx);
+                                    }))
+                                    .child("Enter Path (Ctrl+L)"),
+                            ),
                     )
                     .child(
                         div()
@@ -1216,11 +1551,14 @@ impl SparrowJsonlApp {
 
     fn render_status_bar(&self, cx: &App) -> impl IntoElement {
         let t = self.theme;
-        let left_text = self
-            .file_path
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "Ready — drop a .jsonl or .json file".to_string());
+        let left_text = if self.picker_pending {
+            "Opening system file picker…".to_string()
+        } else {
+            self.file_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "Ready — drop a .jsonl or .json file".to_string())
+        };
 
         let right_text = if let Some(tv) = &self.tree_view {
             let view = tv.read(cx);
@@ -1301,6 +1639,9 @@ impl Render for SparrowJsonlApp {
             .on_action(cx.listener(|this, _: &OpenFile, window, cx| {
                 this.prompt_open_file(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &OpenPath, window, cx| {
+                this.toggle_path_bar(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &ToggleSearch, window, cx| {
                 this.toggle_search_bar(window, cx);
             }))
@@ -1314,6 +1655,10 @@ impl Render for SparrowJsonlApp {
             .when_some(banner_error, |root, err| {
                 root.child(
                     div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
                         .px_3()
                         .py(px(6.0))
                         .bg(t.bg_invalid_row)
@@ -1321,8 +1666,26 @@ impl Render for SparrowJsonlApp {
                         .border_color(t.border_invalid)
                         .text_size(px(12.0))
                         .text_color(t.invalid_text)
-                        .child(err),
+                        .child(div().flex_1().min_w_0().child(err))
+                        .child(
+                            div()
+                                .id("dismiss-error-btn")
+                                .flex_shrink_0()
+                                .px(px(7.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(t.bg_button_hover))
+                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                    this.open_error = None;
+                                    cx.notify();
+                                }))
+                                .child("×"),
+                        ),
                 )
+            })
+            .when(self.active_bar == ActiveBar::OpenPath, |root| {
+                root.child(self.render_open_path_bar(cx))
             })
             .when(self.active_bar == ActiveBar::Jump, |root| {
                 root.child(self.render_jump_bar(cx))
@@ -1358,6 +1721,8 @@ fn main() {
                 KeyBinding::new("cmd-q", Quit, None),
                 KeyBinding::new("ctrl-o", OpenFile, None),
                 KeyBinding::new("cmd-o", OpenFile, None),
+                KeyBinding::new("ctrl-l", OpenPath, None),
+                KeyBinding::new("cmd-l", OpenPath, None),
                 KeyBinding::new("ctrl-f", ToggleSearch, None),
                 KeyBinding::new("cmd-f", ToggleSearch, None),
                 KeyBinding::new("ctrl-g", ToggleJump, None),
@@ -1383,4 +1748,145 @@ fn main() {
 
             cx.activate(true);
         });
+}
+
+/// Parses a user-entered or clipboard-pasted file path (strips quotes,
+/// decodes `file://` URIs, and expands leading `~`).
+fn parse_input_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| trimmed.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+        .unwrap_or(trimmed)
+        .trim();
+
+    if unquoted.is_empty() {
+        return None;
+    }
+
+    if let Some(uri_rest) = unquoted.strip_prefix("file://") {
+        let path_part = uri_rest.strip_prefix("localhost").unwrap_or(uri_rest);
+        let decoded = percent_decode(path_part);
+        return if decoded.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(decoded))
+        };
+    }
+
+    if unquoted == "~" {
+        if let Some(home) = home_dir() {
+            return Some(home);
+        }
+    } else if let Some(rest) = unquoted
+        .strip_prefix("~/")
+        .or_else(|| unquoted.strip_prefix("~\\"))
+    {
+        if let Some(mut home) = home_dir() {
+            home.push(rest);
+            return Some(home);
+        }
+    }
+
+    Some(PathBuf::from(unquoted))
+}
+
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn try_linux_cli_file_picker() -> Option<Result<Option<PathBuf>, String>> {
+    use std::process::Command;
+
+    let candidates: &[(&str, &[&str])] = &[
+        (
+            "zenity",
+            &["--file-selection", "--title=Open JSONL or JSON file"],
+        ),
+        ("kdialog", &["--getopenfilename", "."]),
+    ];
+
+    for (program, args) in candidates {
+        match Command::new(program).args(*args).output() {
+            Ok(output) => {
+                if output.status.success() {
+                    let chosen = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                    return if chosen.is_empty() {
+                        Some(Ok(None))
+                    } else {
+                        Some(Ok(Some(PathBuf::from(chosen))))
+                    };
+                }
+                // Exit code 1 with empty stderr is standard user cancel for zenity/kdialog.
+                if output.status.code() == Some(1)
+                    && String::from_utf8_lossy(&output.stderr).trim().is_empty()
+                {
+                    return Some(Ok(None));
+                }
+                let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                return Some(Err(format!("{program} exited with {}: {err}", output.status)));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Some(Err(format!("{program}: {err}"))),
+        }
+    }
+
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_input_path_handles_quotes_and_file_uris() {
+        assert_eq!(parse_input_path("   "), None);
+        assert_eq!(
+            parse_input_path("  \"/tmp/my file.jsonl\" "),
+            Some(PathBuf::from("/tmp/my file.jsonl"))
+        );
+        assert_eq!(
+            parse_input_path("'/tmp/test.json'"),
+            Some(PathBuf::from("/tmp/test.json"))
+        );
+        assert_eq!(
+            parse_input_path("file:///tmp/my%20trace.jsonl"),
+            Some(PathBuf::from("/tmp/my trace.jsonl"))
+        );
+    }
 }
