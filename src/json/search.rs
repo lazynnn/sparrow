@@ -1,0 +1,865 @@
+//! Streaming, cancellable SIMD substring search over [`JsonDocument`] / [`ByteSource`].
+//!
+//! Uses `memchr::memmem` (case-sensitive) and SIMD `memchr`/`memchr2` (ASCII
+//! case-insensitive) across bounded 4 MiB chunks with boundary overlap, mapping
+//! matched byte offsets to 0-based line indices via binary search on the document's
+//! line-offset index.
+
+use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
+use std::thread;
+
+use memchr::memmem::Finder;
+use memchr::{memchr, memchr2};
+
+use super::jsonl::JsonDocument;
+use super::source::{ByteSource, ByteSpan};
+
+/// Chunk size (4 MiB) per search iteration so cancellation and progress updates stay responsive.
+const SEARCH_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+
+/// Configuration for streaming search.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchOptions {
+    /// If `true`, perform exact byte-level case-sensitive matching.
+    pub case_sensitive: bool,
+    /// Optional cap on total matches returned (prevents unbounded RAM on huge files).
+    pub max_results: Option<usize>,
+    /// Number of matches buffered before emitting a [`SearchEvent::Batch`].
+    pub batch_size: usize,
+    /// Maximum Unicode characters for each match's single-line context snippet (`0` disables snippets).
+    pub snippet_chars: usize,
+}
+
+impl Default for SearchOptions {
+    fn default() -> Self {
+        Self {
+            case_sensitive: true,
+            max_results: Some(10_000),
+            batch_size: 64,
+            snippet_chars: 120,
+        }
+    }
+}
+
+/// A single substring match located in the document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchMatch {
+    /// 0-based record/line index in [`JsonDocument`] (compatible with `LazyJsonTree::row_index_for_line`).
+    pub line_index: usize,
+    /// Absolute byte offset in the underlying [`ByteSource`].
+    pub byte_offset: u64,
+    /// Length of the matched slice in bytes.
+    pub byte_len: usize,
+    /// Short single-line context snippet around the match (empty if `snippet_chars == 0`).
+    pub snippet: String,
+}
+
+/// Progress snapshot emitted during and at the end of a search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchProgress {
+    pub scanned_bytes: u64,
+    pub total_bytes: u64,
+    pub total_matches: usize,
+    pub is_complete: bool,
+    pub cancelled: bool,
+}
+
+impl SearchProgress {
+    /// Progress fraction in `0.0..=1.0`.
+    pub fn fraction(&self) -> f64 {
+        if self.is_complete || self.total_bytes == 0 {
+            1.0
+        } else {
+            (self.scanned_bytes as f64 / self.total_bytes as f64).clamp(0.0, 1.0)
+        }
+    }
+}
+
+/// Event streamed by [`search_with_callback`] or [`spawn_search`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SearchEvent {
+    /// A batch of matches discovered so far.
+    Batch {
+        matches: Vec<SearchMatch>,
+        progress: SearchProgress,
+    },
+    /// Periodic progress update when scanning large regions without matches.
+    Progress(SearchProgress),
+    /// Final completion (or cancellation / max-results reached) event.
+    Finished(SearchProgress),
+    /// An I/O error aborted the search.
+    Error(String),
+}
+
+/// Handle returned by [`spawn_search`]. Dropping it automatically cancels the search.
+pub struct SearchHandle {
+    pub receiver: Receiver<SearchEvent>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl SearchHandle {
+    /// Signals the background search thread to stop promptly.
+    #[inline]
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    /// Returns a clone of the cancellation token.
+    #[inline]
+    pub fn cancel_token(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel)
+    }
+}
+
+impl Drop for SearchHandle {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Spawns a streaming background search on a dedicated worker thread.
+pub fn spawn_search(doc: JsonDocument, query: String, options: SearchOptions) -> SearchHandle {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_bg = Arc::clone(&cancel);
+    let (tx, rx) = mpsc::channel();
+    let tx_err = tx.clone();
+
+    let spawn_res = thread::Builder::new()
+        .name("sparrow-jsonl-search".to_string())
+        .spawn(move || {
+            let res = search_with_callback(&doc, &query, options, cancel_bg, |event| {
+                tx.send(event).is_ok()
+            });
+            if let Err(err) = res {
+                let _ = tx.send(SearchEvent::Error(err.to_string()));
+            }
+        });
+
+    if let Err(err) = spawn_res {
+        let _ = tx_err.send(SearchEvent::Error(format!(
+            "failed to spawn search thread: {err}"
+        )));
+    }
+
+    SearchHandle {
+        receiver: rx,
+        cancel,
+    }
+}
+
+/// Executes a streaming substring search over `doc`, delivering batched matches
+/// and progress events to `on_event`.
+///
+/// Return `false` from `on_event` (or set `cancel` to `true`) to stop early.
+pub fn search_with_callback<F>(
+    doc: &JsonDocument,
+    query: &str,
+    options: SearchOptions,
+    cancel: Arc<AtomicBool>,
+    mut on_event: F,
+) -> io::Result<SearchProgress>
+where
+    F: FnMut(SearchEvent) -> bool,
+{
+    let source = doc.source();
+    let total_bytes = source.len();
+
+    if query.is_empty() || total_bytes == 0 || options.max_results == Some(0) {
+        let done = SearchProgress {
+            scanned_bytes: total_bytes,
+            total_bytes,
+            total_matches: 0,
+            is_complete: true,
+            cancelled: false,
+        };
+        let _ = on_event(SearchEvent::Finished(done));
+        return Ok(done);
+    }
+
+    let batch_size = options.batch_size.max(1);
+    let max_results = options.max_results;
+
+    if options.case_sensitive {
+        search_case_sensitive(doc, query.as_bytes(), batch_size, max_results, options.snippet_chars, &cancel, &mut on_event)
+    } else if query.is_ascii() {
+        search_ascii_case_insensitive(doc, query.as_bytes(), batch_size, max_results, options.snippet_chars, &cancel, &mut on_event)
+    } else {
+        search_unicode_case_insensitive(doc, query, batch_size, max_results, options.snippet_chars, &cancel, &mut on_event)
+    }
+}
+
+fn search_case_sensitive<F>(
+    doc: &JsonDocument,
+    needle: &[u8],
+    batch_size: usize,
+    max_results: Option<usize>,
+    snippet_chars: usize,
+    cancel: &AtomicBool,
+    on_event: &mut F,
+) -> io::Result<SearchProgress>
+where
+    F: FnMut(SearchEvent) -> bool,
+{
+    let source = doc.source();
+    let total_bytes = source.len();
+    let finder = Finder::new(needle);
+    let overlap = needle.len().saturating_sub(1);
+
+    let mut batch: Vec<SearchMatch> = Vec::with_capacity(batch_size.min(256));
+    let mut total_matches = 0usize;
+    let mut offset = 0u64;
+    let mut stopped_early = false;
+    let mut reached_max = false;
+
+    let mut file_buf = if source.as_bytes().is_some() {
+        Vec::new()
+    } else {
+        vec![0u8; SEARCH_CHUNK_BYTES + overlap]
+    };
+
+    while offset < total_bytes {
+        if cancel.load(Ordering::Relaxed) {
+            stopped_early = true;
+            break;
+        }
+
+        let step = ((total_bytes - offset).min(SEARCH_CHUNK_BYTES as u64)) as usize;
+        let window_end = (offset + step as u64 + overlap as u64).min(total_bytes);
+        let window_len = (window_end - offset) as usize;
+
+        let chunk: &[u8] = if let Some(bytes) = source.as_bytes() {
+            &bytes[offset as usize..window_end as usize]
+        } else {
+            let n = read_exact_up_to(source, offset, &mut file_buf[..window_len])?;
+            &file_buf[..n]
+        };
+
+        let non_overlap_limit = step.min(chunk.len());
+        let mut scan_pos = 0usize;
+
+        while scan_pos < non_overlap_limit {
+            if let Some(rel) = finder.find(&chunk[scan_pos..]) {
+                let match_start = scan_pos + rel;
+                if match_start >= non_overlap_limit {
+                    break;
+                }
+                let abs_offset = offset + match_start as u64;
+                let line_index = doc.line_for_offset(abs_offset).unwrap_or(0);
+                let snippet = if snippet_chars > 0 {
+                    extract_match_snippet(source, abs_offset, needle.len(), snippet_chars)
+                } else {
+                    String::new()
+                };
+
+                batch.push(SearchMatch {
+                    line_index,
+                    byte_offset: abs_offset,
+                    byte_len: needle.len(),
+                    snippet,
+                });
+                total_matches += 1;
+
+                if max_results.is_some_and(|cap| total_matches >= cap) {
+                    reached_max = true;
+                    break;
+                }
+
+                if batch.len() >= batch_size {
+                    if cancel.load(Ordering::Relaxed) {
+                        stopped_early = true;
+                        break;
+                    }
+                    let progress = SearchProgress {
+                        scanned_bytes: abs_offset + needle.len() as u64,
+                        total_bytes,
+                        total_matches,
+                        is_complete: false,
+                        cancelled: false,
+                    };
+                    let keep_going = on_event(SearchEvent::Batch {
+                        matches: std::mem::take(&mut batch),
+                        progress,
+                    });
+                    if !keep_going {
+                        stopped_early = true;
+                        break;
+                    }
+                }
+
+                scan_pos = match_start + needle.len().max(1);
+            } else {
+                break;
+            }
+        }
+
+        if stopped_early || reached_max {
+            break;
+        }
+
+        offset += step as u64;
+        if batch.is_empty() && offset < total_bytes {
+            let progress = SearchProgress {
+                scanned_bytes: offset,
+                total_bytes,
+                total_matches,
+                is_complete: false,
+                cancelled: false,
+            };
+            if !on_event(SearchEvent::Progress(progress)) {
+                stopped_early = true;
+                break;
+            }
+        }
+    }
+
+    finalize_search(
+        batch,
+        offset.min(total_bytes),
+        total_bytes,
+        total_matches,
+        stopped_early,
+        reached_max,
+        on_event,
+    )
+}
+
+fn search_ascii_case_insensitive<F>(
+    doc: &JsonDocument,
+    needle: &[u8],
+    batch_size: usize,
+    max_results: Option<usize>,
+    snippet_chars: usize,
+    cancel: &AtomicBool,
+    on_event: &mut F,
+) -> io::Result<SearchProgress>
+where
+    F: FnMut(SearchEvent) -> bool,
+{
+    let source = doc.source();
+    let total_bytes = source.len();
+    let needle_lower: Vec<u8> = needle.iter().map(|b| b.to_ascii_lowercase()).collect();
+    let b0_lower = needle_lower[0];
+    let b0_upper = b0_lower.to_ascii_uppercase();
+    let overlap = needle_lower.len().saturating_sub(1);
+
+    let mut batch: Vec<SearchMatch> = Vec::with_capacity(batch_size.min(256));
+    let mut total_matches = 0usize;
+    let mut offset = 0u64;
+    let mut stopped_early = false;
+    let mut reached_max = false;
+
+    let mut file_buf = if source.as_bytes().is_some() {
+        Vec::new()
+    } else {
+        vec![0u8; SEARCH_CHUNK_BYTES + overlap]
+    };
+
+    while offset < total_bytes {
+        if cancel.load(Ordering::Relaxed) {
+            stopped_early = true;
+            break;
+        }
+
+        let step = ((total_bytes - offset).min(SEARCH_CHUNK_BYTES as u64)) as usize;
+        let window_end = (offset + step as u64 + overlap as u64).min(total_bytes);
+        let window_len = (window_end - offset) as usize;
+
+        let chunk: &[u8] = if let Some(bytes) = source.as_bytes() {
+            &bytes[offset as usize..window_end as usize]
+        } else {
+            let n = read_exact_up_to(source, offset, &mut file_buf[..window_len])?;
+            &file_buf[..n]
+        };
+
+        let non_overlap_limit = step.min(chunk.len());
+        let mut scan_pos = 0usize;
+
+        while scan_pos < non_overlap_limit {
+            let candidate = if b0_lower == b0_upper {
+                memchr(b0_lower, &chunk[scan_pos..non_overlap_limit])
+            } else {
+                memchr2(b0_lower, b0_upper, &chunk[scan_pos..non_overlap_limit])
+            };
+
+            let Some(rel) = candidate else {
+                break;
+            };
+            let match_start = scan_pos + rel;
+            let match_end = match_start + needle_lower.len();
+            if match_end <= chunk.len()
+                && chunk[match_start..match_end].eq_ignore_ascii_case(&needle_lower)
+            {
+                let abs_offset = offset + match_start as u64;
+                let line_index = doc.line_for_offset(abs_offset).unwrap_or(0);
+                let snippet = if snippet_chars > 0 {
+                    extract_match_snippet(source, abs_offset, needle_lower.len(), snippet_chars)
+                } else {
+                    String::new()
+                };
+
+                batch.push(SearchMatch {
+                    line_index,
+                    byte_offset: abs_offset,
+                    byte_len: needle_lower.len(),
+                    snippet,
+                });
+                total_matches += 1;
+
+                if max_results.is_some_and(|cap| total_matches >= cap) {
+                    reached_max = true;
+                    break;
+                }
+
+                if batch.len() >= batch_size {
+                    if cancel.load(Ordering::Relaxed) {
+                        stopped_early = true;
+                        break;
+                    }
+                    let progress = SearchProgress {
+                        scanned_bytes: abs_offset + needle_lower.len() as u64,
+                        total_bytes,
+                        total_matches,
+                        is_complete: false,
+                        cancelled: false,
+                    };
+                    if !on_event(SearchEvent::Batch {
+                        matches: std::mem::take(&mut batch),
+                        progress,
+                    }) {
+                        stopped_early = true;
+                        break;
+                    }
+                }
+
+                scan_pos = match_end;
+            } else {
+                scan_pos = match_start + 1;
+            }
+        }
+
+        if stopped_early || reached_max {
+            break;
+        }
+
+        offset += step as u64;
+        if batch.is_empty() && offset < total_bytes {
+            let progress = SearchProgress {
+                scanned_bytes: offset,
+                total_bytes,
+                total_matches,
+                is_complete: false,
+                cancelled: false,
+            };
+            if !on_event(SearchEvent::Progress(progress)) {
+                stopped_early = true;
+                break;
+            }
+        }
+    }
+
+    finalize_search(
+        batch,
+        offset.min(total_bytes),
+        total_bytes,
+        total_matches,
+        stopped_early,
+        reached_max,
+        on_event,
+    )
+}
+
+fn search_unicode_case_insensitive<F>(
+    doc: &JsonDocument,
+    query: &str,
+    batch_size: usize,
+    max_results: Option<usize>,
+    snippet_chars: usize,
+    cancel: &AtomicBool,
+    on_event: &mut F,
+) -> io::Result<SearchProgress>
+where
+    F: FnMut(SearchEvent) -> bool,
+{
+    let source = doc.source();
+    let total_bytes = source.len();
+    let needle_lower = query.to_lowercase();
+    let finder = Finder::new(needle_lower.as_bytes());
+    let overlap_bytes = query.chars().count().saturating_mul(4).saturating_add(16);
+
+    let mut batch: Vec<SearchMatch> = Vec::with_capacity(batch_size.min(256));
+    let mut total_matches = 0usize;
+    let mut offset = 0u64;
+    let mut stopped_early = false;
+    let mut reached_max = false;
+    let mut file_buf = vec![0u8; SEARCH_CHUNK_BYTES + overlap_bytes + 8];
+
+    while offset < total_bytes {
+        if cancel.load(Ordering::Relaxed) {
+            stopped_early = true;
+            break;
+        }
+
+        let step_raw = ((total_bytes - offset).min(SEARCH_CHUNK_BYTES as u64)) as usize;
+        let window_end = (offset + step_raw as u64 + overlap_bytes as u64).min(total_bytes);
+        let window_len = (window_end - offset) as usize;
+
+        let raw_chunk: &[u8] = if let Some(bytes) = source.as_bytes() {
+            &bytes[offset as usize..window_end as usize]
+        } else {
+            let n = read_exact_up_to(source, offset, &mut file_buf[..window_len])?;
+            &file_buf[..n]
+        };
+
+        // Snap step cleanly to a UTF-8 char boundary when possible.
+        let step = if offset + step_raw as u64 >= total_bytes {
+            raw_chunk.len()
+        } else {
+            snap_to_utf8_boundary(raw_chunk, step_raw.min(raw_chunk.len())).max(1)
+        };
+
+        // Lowercase chunk while building a byte-index mapping back to original bytes.
+        let text = String::from_utf8_lossy(raw_chunk);
+        let mut lower_buf = String::with_capacity(text.len());
+        let mut orig_offsets: Vec<usize> = Vec::with_capacity(text.len() + 1);
+        for (orig_byte_idx, ch) in text.char_indices() {
+            for lc in ch.to_lowercase() {
+                let before = lower_buf.len();
+                lower_buf.push(lc);
+                let after = lower_buf.len();
+                for _ in before..after {
+                    orig_offsets.push(orig_byte_idx);
+                }
+            }
+        }
+        orig_offsets.push(raw_chunk.len());
+
+        let lower_bytes = lower_buf.as_bytes();
+        let mut scan_pos = 0usize;
+        while scan_pos < lower_bytes.len() {
+            let Some(rel) = finder.find(&lower_bytes[scan_pos..]) else {
+                break;
+            };
+            let match_start_lower = scan_pos + rel;
+            let match_end_lower = match_start_lower + needle_lower.len();
+            let orig_start = orig_offsets[match_start_lower];
+            if orig_start >= step {
+                break;
+            }
+            let orig_end = orig_offsets
+                .get(match_end_lower)
+                .copied()
+                .unwrap_or(raw_chunk.len());
+            let byte_len = orig_end.saturating_sub(orig_start).max(1);
+            let abs_offset = offset + orig_start as u64;
+            let line_index = doc.line_for_offset(abs_offset).unwrap_or(0);
+            let snippet = if snippet_chars > 0 {
+                extract_match_snippet(source, abs_offset, byte_len, snippet_chars)
+            } else {
+                String::new()
+            };
+
+            batch.push(SearchMatch {
+                line_index,
+                byte_offset: abs_offset,
+                byte_len,
+                snippet,
+            });
+            total_matches += 1;
+
+            if max_results.is_some_and(|cap| total_matches >= cap) {
+                reached_max = true;
+                break;
+            }
+            if batch.len() >= batch_size {
+                if cancel.load(Ordering::Relaxed) {
+                    stopped_early = true;
+                    break;
+                }
+                let progress = SearchProgress {
+                    scanned_bytes: abs_offset + byte_len as u64,
+                    total_bytes,
+                    total_matches,
+                    is_complete: false,
+                    cancelled: false,
+                };
+                if !on_event(SearchEvent::Batch {
+                    matches: std::mem::take(&mut batch),
+                    progress,
+                }) {
+                    stopped_early = true;
+                    break;
+                }
+            }
+
+            scan_pos = match_end_lower.max(match_start_lower + 1);
+        }
+
+        if stopped_early || reached_max {
+            break;
+        }
+        offset += step as u64;
+    }
+
+    finalize_search(
+        batch,
+        offset.min(total_bytes),
+        total_bytes,
+        total_matches,
+        stopped_early,
+        reached_max,
+        on_event,
+    )
+}
+
+fn finalize_search<F>(
+    batch: Vec<SearchMatch>,
+    scanned_bytes: u64,
+    total_bytes: u64,
+    total_matches: usize,
+    stopped_early: bool,
+    reached_max: bool,
+    on_event: &mut F,
+) -> io::Result<SearchProgress>
+where
+    F: FnMut(SearchEvent) -> bool,
+{
+    let is_complete = !stopped_early && (scanned_bytes >= total_bytes || reached_max);
+    let progress = SearchProgress {
+        scanned_bytes: if is_complete && !reached_max {
+            total_bytes
+        } else {
+            scanned_bytes
+        },
+        total_bytes,
+        total_matches,
+        is_complete,
+        cancelled: stopped_early,
+    };
+
+    if !batch.is_empty() && !stopped_early {
+        let _ = on_event(SearchEvent::Batch {
+            matches: batch,
+            progress,
+        });
+    }
+    let _ = on_event(SearchEvent::Finished(progress));
+    Ok(progress)
+}
+
+fn read_exact_up_to(source: &ByteSource, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        let n = source.read_into(offset + filled as u64, &mut buf[filled..])?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    Ok(filled)
+}
+
+fn snap_to_utf8_boundary(bytes: &[u8], mut idx: usize) -> usize {
+    if idx >= bytes.len() {
+        return bytes.len();
+    }
+    // Walk back past UTF-8 continuation bytes (10xxxxxx).
+    while idx > 0 && (bytes[idx] & 0xC0) == 0x80 {
+        idx -= 1;
+    }
+    idx
+}
+
+/// Extracts a bounded single-line context snippet around `[match_offset, match_offset + match_len)`.
+fn extract_match_snippet(
+    source: &ByteSource,
+    match_offset: u64,
+    match_len: usize,
+    max_chars: usize,
+) -> String {
+    let total = source.len();
+    let half = (max_chars / 2).max(16);
+    let before_bytes = (half * 2) as u64;
+    let after_bytes = ((max_chars.saturating_mul(4)).saturating_add(match_len)) as u64;
+
+    let win_start = match_offset.saturating_sub(before_bytes);
+    let win_end = match_offset
+        .saturating_add(match_len as u64)
+        .saturating_add(after_bytes)
+        .min(total);
+
+    let Ok(raw) = source.read_slice(ByteSpan::new(win_start, win_end)) else {
+        return String::new();
+    };
+
+    let rel_match = (match_offset - win_start) as usize;
+    let rel_match_end = (rel_match + match_len).min(raw.len());
+
+    // Clip to the current physical line so snippets never cross newline boundaries.
+    let line_start = raw[..rel_match]
+        .iter()
+        .rposition(|&b| b == b'\n' || b == b'\r')
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let line_end = raw[rel_match_end..]
+        .iter()
+        .position(|&b| b == b'\n' || b == b'\r')
+        .map(|i| rel_match_end + i)
+        .unwrap_or(raw.len());
+
+    let mut slice_start = line_start;
+    while slice_start < line_end && (raw[slice_start] & 0xC0) == 0x80 {
+        slice_start += 1;
+    }
+
+    let text = String::from_utf8_lossy(&raw[slice_start..line_end]);
+    let mut out = String::with_capacity(max_chars.min(text.len()));
+    for ch in text.chars().take(max_chars) {
+        if ch == '\t' {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::json::jsonl::DocumentMode;
+
+    #[test]
+    fn case_sensitive_and_insensitive_search() {
+        let data = concat!(
+            "{\"id\":0,\"msg\":\"Hello World\"}\n",
+            "{\"id\":1,\"msg\":\"goodbye world\"}\n",
+            "{\"id\":2,\"msg\":\"HELLO sparrow\"}\n",
+            "{\"id\":3,\"msg\":\"Café München\"}\n",
+        );
+        let doc = JsonDocument::open_sync(ByteSource::from_slice(data.as_bytes()), DocumentMode::Jsonl)
+            .unwrap();
+
+        let mut cs_matches = Vec::new();
+        let prog = search_with_callback(
+            &doc,
+            "Hello",
+            SearchOptions {
+                case_sensitive: true,
+                ..Default::default()
+            },
+            Arc::new(AtomicBool::new(false)),
+            |ev| {
+                if let SearchEvent::Batch { matches, .. } = ev {
+                    cs_matches.extend(matches);
+                }
+                true
+            },
+        )
+        .unwrap();
+        assert!(prog.is_complete);
+        assert_eq!(cs_matches.len(), 1);
+        assert_eq!(cs_matches[0].line_index, 0);
+
+        let mut ci_matches = Vec::new();
+        search_with_callback(
+            &doc,
+            "hello",
+            SearchOptions {
+                case_sensitive: false,
+                ..Default::default()
+            },
+            Arc::new(AtomicBool::new(false)),
+            |ev| {
+                if let SearchEvent::Batch { matches, .. } = ev {
+                    ci_matches.extend(matches);
+                }
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(ci_matches.len(), 2);
+        assert_eq!(ci_matches[0].line_index, 0);
+        assert_eq!(ci_matches[1].line_index, 2);
+
+        // Non-ASCII case-insensitive search.
+        let mut uni_matches = Vec::new();
+        search_with_callback(
+            &doc,
+            "café",
+            SearchOptions {
+                case_sensitive: false,
+                ..Default::default()
+            },
+            Arc::new(AtomicBool::new(false)),
+            |ev| {
+                if let SearchEvent::Batch { matches, .. } = ev {
+                    uni_matches.extend(matches);
+                }
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(uni_matches.len(), 1);
+        assert_eq!(uni_matches[0].line_index, 3);
+    }
+
+    #[test]
+    fn search_respects_max_results_and_cancellation() {
+        let mut raw = Vec::new();
+        for i in 0..5_000 {
+            raw.extend_from_slice(format!("{{\"i\":{i},\"tag\":\"needle\"}}\n").as_bytes());
+        }
+        let doc = JsonDocument::open_sync(ByteSource::from_vec(raw), DocumentMode::Jsonl).unwrap();
+
+        let mut found = Vec::new();
+        let prog = search_with_callback(
+            &doc,
+            "needle",
+            SearchOptions {
+                case_sensitive: true,
+                max_results: Some(25),
+                batch_size: 10,
+                snippet_chars: 40,
+            },
+            Arc::new(AtomicBool::new(false)),
+            |ev| {
+                if let SearchEvent::Batch { matches, .. } = ev {
+                    found.extend(matches);
+                }
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(found.len(), 25);
+        assert_eq!(prog.total_matches, 25);
+        assert!(prog.is_complete);
+
+        // Cancellation via callback returning false after first batch.
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut early = Vec::new();
+        let prog2 = search_with_callback(
+            &doc,
+            "needle",
+            SearchOptions {
+                case_sensitive: true,
+                max_results: None,
+                batch_size: 10,
+                snippet_chars: 0,
+            },
+            cancel,
+            |ev| {
+                if let SearchEvent::Batch { matches, .. } = ev {
+                    early.extend(matches);
+                    return false;
+                }
+                true
+            },
+        )
+        .unwrap();
+        assert!(prog2.cancelled);
+        assert_eq!(early.len(), 10);
+    }
+}
