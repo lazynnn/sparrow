@@ -31,7 +31,7 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked --target x86_64-pc-windows-msvc
 
-      - name: Package Windows release zip
+      - name: Stage Windows release files
         shell: pwsh
         run: |
           $stage = "dist/sparrow-windows-x86_64"
@@ -39,11 +39,10 @@ jobs:
           Copy-Item "target/x86_64-pc-windows-msvc/release/sparrow.exe" "$stage/"
           Copy-Item "sparrow.example.toml" "$stage/"
           Copy-Item "LICENSE" "$stage/"
-          Compress-Archive -Path "$stage/*" -DestinationPath "dist/sparrow-windows-x86_64.zip" -Force
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
           name: sparrow-windows-x86_64
-          path: dist/sparrow-windows-x86_64.zip
+          path: dist/sparrow-windows-x86_64
           if-no-files-found: error
