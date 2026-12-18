@@ -2566,7 +2566,7 @@ fn main() {
                 KeyBinding::new("cmd-shift-c", CollapseAll, None),
             ]);
 
-            let bounds = WindowBounds::centered(None, size(px(1240.0), px(820.0)), cx);
+            let bounds = WindowBounds::centered(None, size(px(1280.0), px(720.0)), cx);
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(bounds),
