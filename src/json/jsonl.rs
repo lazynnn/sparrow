@@ -17,8 +17,10 @@ use memchr::{memchr, memchr_iter};
 use super::scanner::{is_json_ws, skip_container_cursor, trim_json_span};
 use super::source::{ByteSource, ByteSpan, SourceCursor};
 
-/// Chunk size (4 MiB) for incremental background newline scanning.
-const INDEX_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+/// Chunk size (256 KiB) for incremental background newline scanning.
+/// Fits comfortably inside L2 cache for SIMD `memchr` while keeping peak scratch
+/// RAM small and avoiding large glibc arena growth.
+const INDEX_CHUNK_BYTES: usize = 256 * 1024;
 
 /// Initial synchronous pre-index cap (256 KiB) for instant first-frame rows in background mode.
 const INITIAL_SYNC_PREINDEX_BYTES: usize = 256 * 1024;
@@ -199,14 +201,15 @@ impl JsonDocument {
         let mut scanner = LineChunkScanner::new(bom_start);
         let mut starts = Vec::new();
         let mut offset = bom_start;
-        let mut read_buf = if source.as_bytes().is_some() {
-            Vec::new()
-        } else {
+        let mut read_buf = if source.is_file_backed() {
             vec![0u8; INDEX_CHUNK_BYTES]
+        } else {
+            Vec::new()
         };
 
+        let mut batch = Vec::new();
         while offset < total_bytes {
-            let mut batch = Vec::new();
+            batch.clear();
             let next_offset =
                 scan_one_chunk(&source, offset, INDEX_CHUNK_BYTES, &mut read_buf, &mut scanner, &mut batch)?;
             starts.extend_from_slice(&batch);
@@ -259,10 +262,10 @@ impl JsonDocument {
         let bom_start = skip_utf8_bom(&source)?;
         let mut scanner = LineChunkScanner::new(bom_start);
         let mut initial_starts = Vec::new();
-        let mut read_buf = if source.as_bytes().is_some() {
-            Vec::new()
-        } else {
+        let mut read_buf = if source.is_file_backed() {
             vec![0u8; INITIAL_SYNC_PREINDEX_BYTES]
+        } else {
+            Vec::new()
         };
 
         let mut offset = bom_start;
@@ -406,6 +409,22 @@ impl JsonDocument {
         Some(ByteSpan::new(start, end))
     }
 
+    /// Returns the byte offset where `line_index + 1` starts (or `total_bytes`
+    /// if `line_index` is the final line and indexing is complete), without
+    /// touching the underlying file or mmap.
+    ///
+    /// Returns `None` if background indexing has not yet indexed past `line_index`.
+    pub fn next_line_start(&self, line_index: usize) -> Option<u64> {
+        let guard = self.inner.index.read().ok()?;
+        if let Some(&next_start) = guard.starts.get(line_index + 1) {
+            return Some(next_start);
+        }
+        if self.inner.is_complete.load(Ordering::Acquire) && line_index < guard.starts.len() {
+            return Some(self.inner.total_bytes);
+        }
+        None
+    }
+
     /// Maps a `byte_offset` in the underlying [`ByteSource`] to its 0-based
     /// line/record index via binary search (`O(log N)`).
     ///
@@ -463,18 +482,19 @@ fn resolve_mode(source: &ByteSource, mode: DocumentMode) -> io::Result<DetectedM
 
 fn run_background_indexer(inner: Arc<DocumentInner>, mut offset: u64, mut scanner: LineChunkScanner) {
     let total = inner.total_bytes;
-    let mut read_buf = if inner.source.as_bytes().is_some() {
-        Vec::new()
-    } else {
+    let mut read_buf = if inner.source.is_file_backed() {
         vec![0u8; INDEX_CHUNK_BYTES]
+    } else {
+        Vec::new()
     };
 
+    let mut batch = Vec::new();
     while offset < total {
         if inner.cancelled.load(Ordering::Relaxed) {
             break;
         }
 
-        let mut batch = Vec::new();
+        batch.clear();
         match scan_one_chunk(
             &inner.source,
             offset,
@@ -595,15 +615,17 @@ fn scan_one_chunk(
         return Ok(total);
     }
 
-    if let Some(bytes) = source.as_bytes() {
-        let start = offset as usize;
-        let end = (start + chunk_size).min(bytes.len());
-        scanner.feed(offset, &bytes[start..end], out_starts);
-        return Ok(end as u64);
+    if !source.is_file_backed() {
+        if let Some(bytes) = source.as_bytes() {
+            let start = offset as usize;
+            let end = (start + chunk_size).min(bytes.len());
+            scanner.feed(offset, &bytes[start..end], out_starts);
+            return Ok(end as u64);
+        }
     }
 
     let want = ((total - offset).min(chunk_size as u64) as usize).min(read_buf.len());
-    let n = source.read_into(offset, &mut read_buf[..want])?;
+    let n = source.read_sequential_into(offset, &mut read_buf[..want])?;
     if n == 0 {
         return Ok(total);
     }

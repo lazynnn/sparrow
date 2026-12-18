@@ -17,6 +17,7 @@ pub use scrollbar::{
 };
 pub use theme::{
     current_theme_mode, format_bytes, format_count, format_duration_ms, format_node_path,
-    format_preview_window_title, parse_line_number, process_rss_bytes, shorten_home_path, Theme,
-    ThemeGlobal, ThemeMode, DEFAULT_PREVIEW_CHARS, ROW_HEIGHT,
+    format_preview_window_title, parse_line_number, process_rss_bytes,
+    reclaim_unused_allocator_memory, shorten_home_path, Theme, ThemeGlobal, ThemeMode,
+    DEFAULT_PREVIEW_CHARS, ROW_HEIGHT,
 };

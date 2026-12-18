@@ -369,19 +369,51 @@ pub fn shorten_home_path(path: &Path) -> String {
     path.display().to_string()
 }
 
-/// Best-effort current process resident memory (RSS) in bytes for the statusline.
+/// Best-effort private RAM (anonymous heap + stack) in bytes used by this
+/// process, excluding clean read-only `mmap` file page-cache pages (`RssFile`).
 pub fn process_rss_bytes() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            if let Some(anon) = parse_proc_status_rss_anon_bytes(&status) {
+                return Some(anon);
+            }
+        }
         let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
         let rss_pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
-        let page_size: u64 = 4096;
-        Some(rss_pages.saturating_mul(page_size))
+        Some(rss_pages.saturating_mul(4096))
     }
     #[cfg(not(target_os = "linux"))]
     {
         None
     }
+}
+
+/// Best-effort hint to the system allocator to return unused freed heap pages
+/// to the OS (invokes `malloc_trim(0)` on Linux glibc; no-op on other targets).
+pub fn reclaim_unused_allocator_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        // SAFETY: `malloc_trim(0)` is thread-safe in glibc and takes no pointers.
+        unsafe {
+            let _ = malloc_trim(0);
+        }
+    }
+}
+
+/// Parses the `RssAnon:` field (in KiB) from Linux `/proc/self/status` into bytes.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_proc_status_rss_anon_bytes(status: &str) -> Option<u64> {
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("RssAnon:") {
+            let kib: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kib.saturating_mul(1024));
+        }
+    }
+    None
 }
 
 /// Formats a display path for a node inside a JSONL or single-JSON document.
@@ -590,5 +622,21 @@ mod tests {
         assert_eq!(classify_scalar_tone("42"), ScalarTone::Number);
         assert_eq!(classify_scalar_tone("-3.14e5"), ScalarTone::Number);
         assert_eq!(classify_scalar_tone("other"), ScalarTone::Other);
+    }
+
+    #[test]
+    fn parse_proc_status_extracts_rss_anon_in_bytes() {
+        let sample = "\
+Name:\tsparrow-jsonl
+VmRSS:\t 4251648 kB
+RssAnon:\t   46080 kB
+RssFile:\t 4205568 kB
+RssShmem:\t       0 kB
+";
+        assert_eq!(
+            parse_proc_status_rss_anon_bytes(sample),
+            Some(46_080 * 1024)
+        );
+        assert_eq!(parse_proc_status_rss_anon_bytes("VmRSS:\t100 kB\n"), None);
     }
 }

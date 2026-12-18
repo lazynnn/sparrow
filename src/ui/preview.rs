@@ -21,8 +21,9 @@ use super::scrollbar::{
     horizontal_scrollbar, vertical_scrollbar, ScrollbarState, SCROLLBAR_THICKNESS,
 };
 use super::theme::{
-    current_theme_mode, format_bytes, format_preview_window_title, node_kind_label, Theme,
-    ThemeGlobal, LOAD_STEP_LARGE_BYTES, LOAD_STEP_SMALL_BYTES, MAX_COPY_BYTES, MONO_FONT,
+    current_theme_mode, format_bytes, format_preview_window_title, node_kind_label,
+    reclaim_unused_allocator_memory, Theme, ThemeGlobal, LOAD_STEP_LARGE_BYTES,
+    LOAD_STEP_SMALL_BYTES, MAX_COPY_BYTES, MONO_FONT,
 };
 
 /// Payload identifying a JSON node to inspect in a standalone floating OS window.
@@ -839,6 +840,16 @@ impl Render for PreviewWindowView {
                     }),
             )
             .child(footer)
+    }
+}
+
+impl Drop for PreviewWindowView {
+    fn drop(&mut self) {
+        let had_large_buffer = self.loaded_text.capacity() >= 64 * 1024;
+        self.loaded_text = String::new();
+        if had_large_buffer {
+            reclaim_unused_allocator_memory();
+        }
     }
 }
 

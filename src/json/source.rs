@@ -60,8 +60,16 @@ impl ByteSpan {
 }
 
 enum ByteSourceInner {
+    #[cfg(unix)]
     Mmap {
         mmap: Mmap,
+        file: File,
+        len: u64,
+    },
+    #[cfg(not(unix))]
+    Mmap {
+        mmap: Mmap,
+        file: Mutex<File>,
         len: u64,
     },
     #[cfg(unix)]
@@ -117,9 +125,19 @@ impl ByteSource {
         // semantics; if mapping fails (e.g. special filesystems, address space limits),
         // we fall back to positional file reads.
         match unsafe { MmapOptions::new().map(&file) } {
-            Ok(mmap) if mmap.len() as u64 == len => Ok(Self {
-                inner: Arc::new(ByteSourceInner::Mmap { mmap, len }),
-            }),
+            Ok(mmap) if mmap.len() as u64 == len => {
+                #[cfg(unix)]
+                let inner = ByteSourceInner::Mmap { mmap, file, len };
+                #[cfg(not(unix))]
+                let inner = ByteSourceInner::Mmap {
+                    mmap,
+                    file: Mutex::new(file),
+                    len,
+                };
+                Ok(Self {
+                    inner: Arc::new(inner),
+                })
+            }
             _ => Ok(Self::wrap_file(file, len)),
         }
     }
@@ -186,6 +204,15 @@ impl ByteSource {
     #[inline]
     pub fn is_mmap(&self) -> bool {
         matches!(&*self.inner, ByteSourceInner::Mmap { .. })
+    }
+
+    /// Returns `true` if backed by a file on disk (`Mmap` or `File`).
+    #[inline]
+    pub fn is_file_backed(&self) -> bool {
+        matches!(
+            &*self.inner,
+            ByteSourceInner::Mmap { .. } | ByteSourceInner::File { .. }
+        )
     }
 
     /// Fast-path direct slice access when backed by `mmap` or in-memory bytes.
@@ -271,12 +298,40 @@ impl ByteSource {
 
         let max_read = (total - offset).min(buf.len() as u64) as usize;
         let dst = &mut buf[..max_read];
+        self.read_file_at(offset, dst)
+    }
 
+    /// Reads up to `buf.len()` bytes starting at `offset` directly via positional
+    /// file I/O (`pread` on Unix) when file-backed, avoiding faulting gigabytes of
+    /// sequential scan pages into the process `mmap` page table (`VmRSS`/`RssFile`).
+    ///
+    /// For in-memory sources, copies directly from memory.
+    pub fn read_sequential_into(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        let total = self.len();
+        if offset >= total || buf.is_empty() {
+            return Ok(0);
+        }
+
+        if let ByteSourceInner::Memory(bytes) = &*self.inner {
+            let start = offset as usize;
+            let avail = bytes.len().saturating_sub(start);
+            let n = avail.min(buf.len());
+            buf[..n].copy_from_slice(&bytes[start..start + n]);
+            return Ok(n);
+        }
+
+        let max_read = (total - offset).min(buf.len() as u64) as usize;
+        let dst = &mut buf[..max_read];
+        self.read_file_at(offset, dst)
+    }
+
+    fn read_file_at(&self, offset: u64, dst: &mut [u8]) -> io::Result<usize> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::FileExt;
-            let ByteSourceInner::File { file, .. } = &*self.inner else {
-                unreachable!();
+            let file = match &*self.inner {
+                ByteSourceInner::Mmap { file, .. } | ByteSourceInner::File { file, .. } => file,
+                ByteSourceInner::Memory(_) => unreachable!(),
             };
             let mut total_read = 0;
             while total_read < dst.len() {
@@ -293,8 +348,9 @@ impl ByteSource {
         #[cfg(not(unix))]
         {
             use std::io::{Read, Seek, SeekFrom};
-            let ByteSourceInner::File { file, .. } = &*self.inner else {
-                unreachable!();
+            let file = match &*self.inner {
+                ByteSourceInner::Mmap { file, .. } | ByteSourceInner::File { file, .. } => file,
+                ByteSourceInner::Memory(_) => unreachable!(),
             };
             let mut guard = file
                 .lock()

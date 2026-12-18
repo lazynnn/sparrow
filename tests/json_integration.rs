@@ -463,6 +463,7 @@ fn streaming_search_cancellation_and_jump_to_line_with_expanded_nodes() {
             max_results: None,
             batch_size: 16,
             snippet_chars: 80,
+            ..Default::default()
         },
     );
 
@@ -520,6 +521,7 @@ fn streaming_search_cancellation_and_jump_to_line_with_expanded_nodes() {
             max_results: None,
             batch_size: 32,
             snippet_chars: 0,
+            ..Default::default()
         },
         cancel,
         |ev| {

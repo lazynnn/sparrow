@@ -33,8 +33,8 @@ use sparrow::json::{
 };
 use sparrow::ui::{
     current_theme_mode, format_bytes, format_count, format_duration_ms, parse_line_number,
-    process_rss_bytes, shorten_home_path, JsonTreeEvent, JsonTreeView, Theme, ThemeGlobal,
-    ThemeMode,
+    process_rss_bytes, reclaim_unused_allocator_memory, shorten_home_path, JsonTreeEvent,
+    JsonTreeView, Theme, ThemeGlobal, ThemeMode,
 };
 
 actions!(
@@ -449,6 +449,7 @@ impl SparrowJsonlApp {
         self.search_error = None;
         self.search_started_at = None;
         self.search_elapsed = None;
+        reclaim_unused_allocator_memory();
 
         if needs_poll {
             self.start_index_polling(doc_for_poll, cx);
@@ -852,6 +853,7 @@ impl SparrowJsonlApp {
         self.search_error = None;
         self.search_started_at = None;
         self.search_elapsed = None;
+        reclaim_unused_allocator_memory();
         self.sync_tree_search_query(cx);
         cx.notify();
     }
@@ -886,7 +888,8 @@ impl SparrowJsonlApp {
             case_sensitive: self.search_case_sensitive,
             max_results: Some(10_000),
             batch_size: 64,
-            snippet_chars: 120,
+            snippet_chars: 0,
+            one_match_per_line: true,
         };
         let handle = spawn_search(doc, self.search_query.clone(), options);
         self.search_handle = Some(handle);
