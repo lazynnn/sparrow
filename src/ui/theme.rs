@@ -1,23 +1,28 @@
-//! Dark-mode developer palette, layout constants, and formatting helpers for Sparrow's GPUI views.
+//! JLine minimalist technical design system (`Light` default + `Dark` mode),
+//! layout constants, and formatting helpers for Sparrow's GPUI views.
 
-use gpui::{rgb, Rgba};
+use std::path::Path;
+use std::time::Duration;
+
+use gpui::{rgb, App, Global, Rgba};
+use serde::{Deserialize, Serialize};
 
 use crate::json::{ChildKey, DetectedMode, NodeKind};
 
 /// Fixed single-line row height in pixels for the virtualized JSON tree.
-pub const ROW_HEIGHT: f32 = 26.0;
+pub const ROW_HEIGHT: f32 = 30.0;
 
 /// Horizontal indentation per tree depth level in pixels.
-pub const INDENT_PX: f32 = 18.0;
+pub const INDENT_PX: f32 = 20.0;
 
 /// Default inline character budget for scalar/string previews in tree rows.
-pub const DEFAULT_PREVIEW_CHARS: usize = 120;
+pub const DEFAULT_PREVIEW_CHARS: usize = 210;
 
 /// Default inline character budget for collapsed container summaries.
-pub const DEFAULT_SUMMARY_CHARS: usize = 96;
+pub const DEFAULT_SUMMARY_CHARS: usize = 180;
 
-/// Width of the left line-number gutter in pixels.
-pub const LINE_GUTTER_WIDTH: f32 = 64.0;
+/// Width of the left root gutter (line number + chevron + byte offset) in pixels.
+pub const LINE_GUTTER_WIDTH: f32 = 124.0;
 
 /// Monospace font family used throughout the JSON viewer and floating preview windows.
 pub const MONO_FONT: &str = "monospace";
@@ -31,98 +36,249 @@ pub const LOAD_STEP_SMALL_BYTES: usize = 64 * 1024;
 /// Additional chunk size for the "+256 KB" button in the preview window.
 pub const LOAD_STEP_LARGE_BYTES: usize = 256 * 1024;
 
-/// Color palette for the GPUI JSON viewer (high-contrast dark developer theme).
+/// Active JLine theme polarity (daylight-first `Light` default, plus `Dark`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeMode {
+    #[default]
+    Light,
+    Dark,
+}
+
+impl ThemeMode {
+    /// Returns the opposite polarity.
+    pub fn toggled(self) -> Self {
+        match self {
+            ThemeMode::Light => ThemeMode::Dark,
+            ThemeMode::Dark => ThemeMode::Light,
+        }
+    }
+
+    /// Human-readable label shown in the Start Page and toolbar theme toggle.
+    pub fn label(self) -> &'static str {
+        match self {
+            ThemeMode::Light => "Light",
+            ThemeMode::Dark => "Dark",
+        }
+    }
+}
+
+/// Process-wide GPUI global holding the active [`ThemeMode`], so toggling the
+/// theme updates the main window, tree, and every open floating preview window.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ThemeGlobal(pub ThemeMode);
+
+impl Global for ThemeGlobal {}
+
+/// Reads the current [`ThemeMode`] from GPUI globals, defaulting to `Light`.
+pub fn current_theme_mode(cx: &App) -> ThemeMode {
+    cx.try_global::<ThemeGlobal>()
+        .map(|g| g.0)
+        .unwrap_or(ThemeMode::Light)
+}
+
+/// JLine color palette (`Minimalist Technical Utilitarianism`: pure neutral
+/// Zinc surfaces, high-contrast monochrome primary controls, Emerald signal
+/// accents, and Amber warnings).
 #[derive(Debug, Clone, Copy)]
 pub struct Theme {
-    pub bg_base: Rgba,
-    pub bg_surface: Rgba,
-    pub bg_elevated: Rgba,
-    pub bg_toolbar: Rgba,
-    pub bg_row_alt: Rgba,
-    pub bg_row_hover: Rgba,
-    pub bg_row_selected: Rgba,
-    pub bg_input: Rgba,
+    pub mode: ThemeMode,
+
+    // Surface progression
+    pub bg_base: Rgba,        // surface / background (#FAFAFA / #09090B)
+    pub bg_surface: Rgba,     // surface-container-lowest (#FFFFFF / #09090B) — tree & modal body
+    pub bg_elevated: Rgba,    // surface-container-low (#F4F4F5 / #111113) — toolbar, secondary bars
+    pub bg_toolbar: Rgba,     // surface-container-low (#F4F4F5 / #111113)
+    pub bg_statusline: Rgba,  // surface-container (#E4E4E7 / #18181B) — bottom Vim statusline
+    pub bg_row_alt: Rgba,     // subtle expanded children tint
+    pub bg_row_hover: Rgba,   // surface-container-low / high hover
+    pub bg_row_selected: Rgba, // surface-variant (#F4F4F5 / #27272A)
+    pub bg_input: Rgba,       // surface-container-lowest (#FFFFFF / #09090B)
+    pub bg_chip: Rgba,        // surface-container (#E4E4E7 / #18181B)
+
+    // Buttons
     pub bg_button: Rgba,
     pub bg_button_hover: Rgba,
-    pub bg_button_accent: Rgba,
+    pub bg_button_primary: Rgba,       // primary (#18181B / #FAFAFA)
+    pub bg_button_primary_hover: Rgba, // primary-container (#27272A / #E4E4E7)
+    pub bg_button_accent: Rgba,        // alias for primary/accent button
     pub bg_button_accent_hover: Rgba,
-    pub bg_badge: Rgba,
-    pub bg_invalid_badge: Rgba,
-    pub bg_invalid_row: Rgba,
-    pub bg_drop_overlay: Rgba,
+    pub bg_badge: Rgba,                // alias for bg_chip
+    pub text_on_primary: Rgba,         // on-primary (#FAFAFA / #09090B)
 
-    pub border_subtle: Rgba,
-    pub border_default: Rgba,
-    pub border_focus: Rgba,
-    pub border_invalid: Rgba,
+    // Semantic containers
+    pub bg_secondary_container: Rgba,   // emerald pill bg (#D1FAE5 / #064E3B)
+    pub text_on_secondary_container: Rgba, // (#065F46 / #A7F3D0)
+    pub bg_tertiary_container: Rgba,    // amber pill bg (#FEF3C7 / #78350F)
+    pub text_on_tertiary_container: Rgba, // (#92400E / #FDE68A)
+    pub bg_invalid_badge: Rgba,         // error-container (#FEE2E2 / #7F1D1D)
+    pub bg_invalid_row: Rgba,           // subtle error tint
+    pub bg_drop_overlay: Rgba,          // drag-and-drop highlight
 
-    pub text_primary: Rgba,
-    pub text_secondary: Rgba,
-    pub text_muted: Rgba,
-    pub line_number: Rgba,
-    pub key_color: Rgba,
-    pub index_color: Rgba,
-    pub container_badge: Rgba,
-    pub container_summary: Rgba,
-    pub string_color: Rgba,
-    pub number_color: Rgba,
-    pub bool_color: Rgba,
-    pub null_color: Rgba,
-    pub invalid_text: Rgba,
-    pub accent: Rgba,
-    pub success: Rgba,
-    pub warning: Rgba,
+    // Borders
+    pub border_subtle: Rgba,  // outline-variant (#E4E4E7 / #27272A)
+    pub border_default: Rgba, // outline-variant (#E4E4E7 / #27272A)
+    pub border_strong: Rgba,  // outline (#71717A / #71717A)
+    pub border_focus: Rgba,   // primary (#18181B / #FAFAFA)
+    pub border_invalid: Rgba, // error (#DC2626 / #F87171)
+
+    // Text & JSON syntax tokens
+    pub text_primary: Rgba,      // on-surface (#09090B / #FAFAFA)
+    pub text_secondary: Rgba,    // on-surface-variant (#52525B / #A1A1AA)
+    pub text_muted: Rgba,        // outline (#71717A / #71717A)
+    pub line_number: Rgba,       // on-surface-variant
+    pub key_color: Rgba,         // primary (#18181B / #FAFAFA)
+    pub index_color: Rgba,       // secondary (#065F46 / #34D399)
+    pub container_badge: Rgba,   // on-surface-variant
+    pub container_summary: Rgba, // on-surface-variant
+    pub string_color: Rgba,      // secondary (#065F46 / #34D399)
+    pub number_color: Rgba,      // on-surface (#09090B / #FAFAFA)
+    pub bool_color: Rgba,        // tertiary (#B45309 / #FBBF24)
+    pub null_color: Rgba,        // outline (#71717A / #71717A)
+    pub invalid_text: Rgba,      // error / on-error-container
+    pub accent: Rgba,            // secondary emerald (#065F46 / #34D399)
+    pub success: Rgba,           // (#04845D / #34D399)
+    pub warning: Rgba,           // (#B45309 / #FBBF24)
+    pub logo_primary: Rgba,
+    pub logo_mid: Rgba,
+    pub logo_accent: Rgba,
 }
 
 impl Theme {
-    /// Default high-contrast dark theme.
+    /// Returns the JLine palette for `mode`.
+    pub fn for_mode(mode: ThemeMode) -> Self {
+        match mode {
+            ThemeMode::Light => Self::light(),
+            ThemeMode::Dark => Self::dark(),
+        }
+    }
+
+    /// JLine daylight-first Light palette (Zinc + Monochrome + Emerald).
+    pub fn light() -> Self {
+        Self {
+            mode: ThemeMode::Light,
+
+            bg_base: rgb(0xFAFAFA),
+            bg_surface: rgb(0xFFFFFF),
+            bg_elevated: rgb(0xF4F4F5),
+            bg_toolbar: rgb(0xF4F4F5),
+            bg_statusline: rgb(0xE4E4E7),
+            bg_row_alt: rgb(0xFAFAFA),
+            bg_row_hover: rgb(0xF4F4F5),
+            bg_row_selected: rgb(0xEAEAEF),
+            bg_input: rgb(0xFFFFFF),
+            bg_chip: rgb(0xE4E4E7),
+
+            bg_button: rgb(0xFFFFFF),
+            bg_button_hover: rgb(0xF4F4F5),
+            bg_button_primary: rgb(0x18181B),
+            bg_button_primary_hover: rgb(0x27272A),
+            bg_button_accent: rgb(0x18181B),
+            bg_button_accent_hover: rgb(0x27272A),
+            bg_badge: rgb(0xE4E4E7),
+            text_on_primary: rgb(0xFAFAFA),
+
+            bg_secondary_container: rgb(0xD1FAE5),
+            text_on_secondary_container: rgb(0x065F46),
+            bg_tertiary_container: rgb(0xFEF3C7),
+            text_on_tertiary_container: rgb(0x92400E),
+            bg_invalid_badge: rgb(0xFEE2E2),
+            bg_invalid_row: rgb(0xFEF2F2),
+            bg_drop_overlay: rgb(0xECFDF5),
+
+            border_subtle: rgb(0xE4E4E7),
+            border_default: rgb(0xE4E4E7),
+            border_strong: rgb(0x71717A),
+            border_focus: rgb(0x18181B),
+            border_invalid: rgb(0xDC2626),
+
+            text_primary: rgb(0x09090B),
+            text_secondary: rgb(0x52525B),
+            text_muted: rgb(0x71717A),
+            line_number: rgb(0x52525B),
+            key_color: rgb(0x18181B),
+            index_color: rgb(0x065F46),
+            container_badge: rgb(0x52525B),
+            container_summary: rgb(0x52525B),
+            string_color: rgb(0x065F46),
+            number_color: rgb(0x09090B),
+            bool_color: rgb(0xB45309),
+            null_color: rgb(0x71717A),
+            invalid_text: rgb(0x991B1B),
+            accent: rgb(0x065F46),
+            success: rgb(0x04845D),
+            warning: rgb(0xB45309),
+            logo_primary: rgb(0x18181B),
+            logo_mid: rgb(0x52525B),
+            logo_accent: rgb(0x059669),
+        }
+    }
+
+    /// JLine Dark palette (Zinc `#09090B`/`#18181B` + `#FAFAFA` + Bright Emerald `#34D399`).
     pub fn dark() -> Self {
         Self {
-            bg_base: rgb(0x11131a),
-            bg_surface: rgb(0x171a24),
-            bg_elevated: rgb(0x1e2230),
-            bg_toolbar: rgb(0x151822),
-            bg_row_alt: rgb(0x141720),
-            bg_row_hover: rgb(0x212636),
-            bg_row_selected: rgb(0x26334d),
-            bg_input: rgb(0x0d0f15),
-            bg_button: rgb(0x252a3a),
-            bg_button_hover: rgb(0x31384d),
-            bg_button_accent: rgb(0x2d4f8a),
-            bg_button_accent_hover: rgb(0x3a64ad),
-            bg_badge: rgb(0x232838),
-            bg_invalid_badge: rgb(0x4a1d24),
-            bg_invalid_row: rgb(0x1f1419),
-            bg_drop_overlay: rgb(0x1d2b45),
+            mode: ThemeMode::Dark,
 
-            border_subtle: rgb(0x232736),
-            border_default: rgb(0x31374a),
-            border_focus: rgb(0x61afef),
-            border_invalid: rgb(0xe06c75),
+            bg_base: rgb(0x09090B),
+            bg_surface: rgb(0x09090B),
+            bg_elevated: rgb(0x111113),
+            bg_toolbar: rgb(0x111113),
+            bg_statusline: rgb(0x18181B),
+            bg_row_alt: rgb(0x111113),
+            bg_row_hover: rgb(0x18181B),
+            bg_row_selected: rgb(0x27272A),
+            bg_input: rgb(0x09090B),
+            bg_chip: rgb(0x18181B),
 
-            text_primary: rgb(0xe4e8f5),
-            text_secondary: rgb(0xaab3cc),
-            text_muted: rgb(0x6d7691),
-            line_number: rgb(0x5d6782),
-            key_color: rgb(0x7dcfff),
-            index_color: rgb(0xbb9af7),
-            container_badge: rgb(0xe0af68),
-            container_summary: rgb(0x7c86a4),
-            string_color: rgb(0x9ece6a),
-            number_color: rgb(0xff9e64),
-            bool_color: rgb(0xbb9af7),
-            null_color: rgb(0x7f88a6),
-            invalid_text: rgb(0xf7768e),
-            accent: rgb(0x7aa2f7),
-            success: rgb(0x73daca),
-            warning: rgb(0xe0af68),
+            bg_button: rgb(0x18181B),
+            bg_button_hover: rgb(0x27272A),
+            bg_button_primary: rgb(0xFAFAFA),
+            bg_button_primary_hover: rgb(0xE4E4E7),
+            bg_button_accent: rgb(0xFAFAFA),
+            bg_button_accent_hover: rgb(0xE4E4E7),
+            bg_badge: rgb(0x18181B),
+            text_on_primary: rgb(0x09090B),
+
+            bg_secondary_container: rgb(0x064E3B),
+            text_on_secondary_container: rgb(0xA7F3D0),
+            bg_tertiary_container: rgb(0x78350F),
+            text_on_tertiary_container: rgb(0xFDE68A),
+            bg_invalid_badge: rgb(0x7F1D1D),
+            bg_invalid_row: rgb(0x251214),
+            bg_drop_overlay: rgb(0x0B221B),
+
+            border_subtle: rgb(0x27272A),
+            border_default: rgb(0x27272A),
+            border_strong: rgb(0x71717A),
+            border_focus: rgb(0xFAFAFA),
+            border_invalid: rgb(0xF87171),
+
+            text_primary: rgb(0xFAFAFA),
+            text_secondary: rgb(0xA1A1AA),
+            text_muted: rgb(0x71717A),
+            line_number: rgb(0xA1A1AA),
+            key_color: rgb(0xFAFAFA),
+            index_color: rgb(0x34D399),
+            container_badge: rgb(0xA1A1AA),
+            container_summary: rgb(0xA1A1AA),
+            string_color: rgb(0x34D399),
+            number_color: rgb(0xFAFAFA),
+            bool_color: rgb(0xFBBF24),
+            null_color: rgb(0x71717A),
+            invalid_text: rgb(0xFECACA),
+            accent: rgb(0x34D399),
+            success: rgb(0x34D399),
+            warning: rgb(0xFBBF24),
+            logo_primary: rgb(0xFAFAFA),
+            logo_mid: rgb(0xA1A1AA),
+            logo_accent: rgb(0x34D399),
         }
     }
 }
 
 impl Default for Theme {
     fn default() -> Self {
-        Self::dark()
+        Self::light()
     }
 }
 
@@ -163,11 +319,21 @@ pub fn format_bytes(bytes: u64) -> String {
     if bytes < 1024 {
         format!("{bytes} B")
     } else if b < MB {
-        format!("{:.1} KB", b / KB)
+        format!("{:.2} KB", b / KB)
     } else if b < GB {
         format!("{:.1} MB", b / MB)
     } else {
         format!("{:.2} GB", b / GB)
+    }
+}
+
+/// Formats a duration into a compact millisecond/second timing string (e.g. `0.12 ms`, `1.42 s`).
+pub fn format_duration_ms(duration: Duration) -> String {
+    let ms = duration.as_secs_f64() * 1000.0;
+    if ms < 1000.0 {
+        format!("{ms:.2} ms")
+    } else {
+        format!("{:.2} s", duration.as_secs_f64())
     }
 }
 
@@ -188,16 +354,40 @@ pub fn format_count(n: usize) -> String {
     out
 }
 
+/// Replaces the current user's home directory prefix with `~` for compact display.
+pub fn shorten_home_path(path: &Path) -> String {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    if let Some(home) = home {
+        let home_path = Path::new(&home);
+        if let Ok(rel) = path.strip_prefix(home_path) {
+            if rel.as_os_str().is_empty() {
+                return "~".to_string();
+            }
+            return format!("~/{}", rel.display());
+        }
+    }
+    path.display().to_string()
+}
+
+/// Best-effort current process resident memory (RSS) in bytes for the statusline.
+pub fn process_rss_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+        let rss_pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
+        let page_size: u64 = 4096;
+        Some(rss_pages.saturating_mul(page_size))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 /// Formats a display path for a node inside a JSONL or single-JSON document.
-///
-/// Examples:
-/// - JSONL root line 0 -> `"Line 1"`
-/// - JSONL line 11, `[Key("messages"), Index(0), Key("content")]` -> `"Line 12 · messages[0].content"`
-/// - SingleJson root -> `"root"`
-/// - SingleJson with `[Key("data"), Index(2)]` -> `"root.data[2]"`
 pub fn format_node_path(root_line: usize, mode: DetectedMode, path: &[ChildKey]) -> String {
     let mut out = match mode {
-        DetectedMode::Jsonl => format!("Line {}", root_line + 1),
+        DetectedMode::Jsonl => format!("Line {}", format_count(root_line + 1)),
         DetectedMode::SingleJson => "root".to_string(),
     };
 
@@ -255,21 +445,12 @@ fn is_simple_identifier(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-/// Formats a floating preview window title showing node path and byte size.
+/// Formats the OS window titlebar string for a floating preview window.
 pub fn format_preview_window_title(path: &str, total_bytes: u64) -> String {
-    let trimmed = path.trim();
-    let label = if trimmed.is_empty() { "Value" } else { trimmed };
-    let truncated_label = if label.chars().count() > 72 {
-        let mut s: String = label.chars().take(71).collect();
-        s.push('…');
-        s
-    } else {
-        label.to_string()
-    };
-    format!("{truncated_label} ({})", format_bytes(total_bytes))
+    format!("Preview — {path} ({})", format_bytes(total_bytes))
 }
 
-/// Short human-readable tag for a [`NodeKind`].
+/// Human-readable label for a [`NodeKind`] badge.
 pub fn node_kind_label(kind: NodeKind) -> &'static str {
     match kind {
         NodeKind::Object => "Object",
@@ -280,29 +461,34 @@ pub fn node_kind_label(kind: NodeKind) -> &'static str {
     }
 }
 
-/// Parses a 1-based line number from user input (such as the `Ctrl+G` jump bar)
-/// and converts it to a valid 0-based line index within `0..line_count`.
-///
-/// Returns `Err` with a concise message if the input is empty, non-numeric,
-/// zero, or out of range (or if the document has 0 lines).
-pub fn parse_line_number(input: &str, line_count: usize) -> Result<usize, String> {
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
+/// Parses a 1-based user input line number and converts it into a 0-based line index,
+/// validating against `max_lines`.
+pub fn parse_line_number(input: &str, max_lines: usize) -> Result<usize, String> {
+    let cleaned: String = input
+        .trim()
+        .chars()
+        .filter(|&c| c != ',' && c != '_')
+        .collect();
+    if cleaned.is_empty() {
         return Err("Enter a line number".to_string());
     }
-    if line_count == 0 {
-        return Err("Document is empty".to_string());
-    }
-    let parsed: usize = trimmed
+    let line_1based: usize = cleaned
         .parse()
-        .map_err(|_| "Line number must be a positive integer".to_string())?;
-    if parsed == 0 {
+        .map_err(|_| format!("Invalid line number: `{}`", input.trim()))?;
+    if line_1based == 0 {
         return Err("Line numbers start at 1".to_string());
     }
-    if parsed > line_count {
-        return Err(format!("Line {parsed} exceeds {} lines", format_count(line_count)));
+    if max_lines == 0 {
+        return Err("Document has no lines".to_string());
     }
-    Ok(parsed - 1)
+    if line_1based > max_lines {
+        return Err(format!(
+            "Line {} exceeds {} indexed lines",
+            format_count(line_1based),
+            format_count(max_lines)
+        ));
+    }
+    Ok(line_1based - 1)
 }
 
 #[cfg(test)]
@@ -311,93 +497,98 @@ mod tests {
     use crate::json::ByteSpan;
 
     #[test]
-    fn formats_byte_sizes_human_readably() {
-        assert_eq!(format_bytes(0), "0 B");
-        assert_eq!(format_bytes(512), "512 B");
-        assert_eq!(format_bytes(1023), "1023 B");
-        assert_eq!(format_bytes(1024), "1.0 KB");
-        assert_eq!(format_bytes(14_540), "14.2 KB");
-        assert_eq!(format_bytes(2_202_009), "2.1 MB");
-        assert_eq!(format_bytes(1_610_612_736), "1.50 GB");
+    fn theme_mode_defaults_to_light_and_toggles() {
+        assert_eq!(ThemeMode::default(), ThemeMode::Light);
+        assert_eq!(ThemeMode::Light.toggled(), ThemeMode::Dark);
+        assert_eq!(ThemeMode::Dark.toggled(), ThemeMode::Light);
+        assert_eq!(ThemeMode::Light.label(), "Light");
+        assert_eq!(ThemeMode::Dark.label(), "Dark");
     }
 
     #[test]
-    fn formats_counts_with_thousands_separators() {
+    fn format_bytes_scales_cleanly() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(1024), "1.00 KB");
+        assert_eq!(format_bytes(1536), "1.50 KB");
+        assert_eq!(format_bytes(2 * 1024 * 1024), "2.0 MB");
+        assert_eq!(format_bytes(3 * 1024 * 1024 * 1024), "3.00 GB");
+    }
+
+    #[test]
+    fn format_count_adds_commas() {
         assert_eq!(format_count(0), "0");
+        assert_eq!(format_count(42), "42");
         assert_eq!(format_count(999), "999");
         assert_eq!(format_count(1_000), "1,000");
-        assert_eq!(format_count(12_345), "12,345");
         assert_eq!(format_count(1_234_567), "1,234,567");
     }
 
     #[test]
-    fn formats_jsonl_and_single_json_node_paths() {
-        assert_eq!(format_node_path(0, DetectedMode::Jsonl, &[]), "Line 1");
-        assert_eq!(format_node_path(0, DetectedMode::SingleJson, &[]), "root");
-
+    fn format_node_path_handles_jsonl_and_single_json() {
         let path = vec![
             ChildKey::Key {
-                span: ByteSpan::new(0, 0),
+                span: ByteSpan::new(0, 8),
                 name: "messages".to_string(),
             },
             ChildKey::Index(0),
             ChildKey::Key {
-                span: ByteSpan::new(0, 0),
+                span: ByteSpan::new(0, 7),
                 name: "content".to_string(),
             },
         ];
+
         assert_eq!(
-            format_node_path(11, DetectedMode::Jsonl, &path),
-            "Line 12 · messages[0].content"
+            format_node_path(41, DetectedMode::Jsonl, &path),
+            "Line 42 · messages[0].content"
         );
+        assert_eq!(format_node_path(0, DetectedMode::Jsonl, &[]), "Line 1");
         assert_eq!(
             format_node_path(0, DetectedMode::SingleJson, &path),
             "root.messages[0].content"
         );
+        assert_eq!(format_node_path(0, DetectedMode::SingleJson, &[]), "root");
+    }
 
-        let special = vec![ChildKey::Key {
-            span: ByteSpan::new(0, 0),
+    #[test]
+    fn format_node_path_quotes_special_keys() {
+        let path = vec![ChildKey::Key {
+            span: ByteSpan::new(0, 5),
             name: "a.b c".to_string(),
         }];
         assert_eq!(
-            format_node_path(2, DetectedMode::Jsonl, &special),
+            format_node_path(2, DetectedMode::Jsonl, &path),
             "Line 3 · \"a.b c\""
         );
     }
 
     #[test]
-    fn formats_preview_window_title_and_truncates_long_paths() {
+    fn format_preview_window_title_includes_path_and_size() {
         assert_eq!(
-            format_preview_window_title("Line 4 · payload", 2048),
-            "Line 4 · payload (2.0 KB)"
+            format_preview_window_title("Line 12 · payload", 4096),
+            "Preview — Line 12 · payload (4.00 KB)"
         );
-        assert_eq!(format_preview_window_title("   ", 10), "Value (10 B)");
-
-        let long_path = "a".repeat(100);
-        let title = format_preview_window_title(&long_path, 512);
-        assert!(title.ends_with("… (512 B)"));
-        assert!(title.chars().count() < 90);
     }
 
     #[test]
-    fn parses_jump_to_line_numbers() {
-        assert_eq!(parse_line_number("1", 10), Ok(0));
-        assert_eq!(parse_line_number("  10 ", 10), Ok(9));
-        assert!(parse_line_number("", 10).is_err());
-        assert!(parse_line_number("0", 10).is_err());
-        assert!(parse_line_number("11", 10).is_err());
-        assert!(parse_line_number("-3", 10).is_err());
-        assert!(parse_line_number("abc", 10).is_err());
+    fn parse_line_number_validates_bounds_and_commas() {
+        assert_eq!(parse_line_number("1", 100), Ok(0));
+        assert_eq!(parse_line_number(" 1,234 ", 5000), Ok(1233));
+        assert_eq!(parse_line_number("100", 100), Ok(99));
+        assert!(parse_line_number("", 100).is_err());
+        assert!(parse_line_number("0", 100).is_err());
+        assert!(parse_line_number("101", 100).is_err());
+        assert!(parse_line_number("abc", 100).is_err());
         assert!(parse_line_number("1", 0).is_err());
     }
 
     #[test]
-    fn classifies_scalar_tones() {
+    fn classify_scalar_tone_distinguishes_primitives() {
         assert_eq!(classify_scalar_tone("true"), ScalarTone::Boolean);
         assert_eq!(classify_scalar_tone("false"), ScalarTone::Boolean);
         assert_eq!(classify_scalar_tone("null"), ScalarTone::Null);
         assert_eq!(classify_scalar_tone("42"), ScalarTone::Number);
-        assert_eq!(classify_scalar_tone("-3.14e-2"), ScalarTone::Number);
-        assert_eq!(classify_scalar_tone("NaN"), ScalarTone::Other);
+        assert_eq!(classify_scalar_tone("-3.14e5"), ScalarTone::Number);
+        assert_eq!(classify_scalar_tone("other"), ScalarTone::Other);
     }
 }

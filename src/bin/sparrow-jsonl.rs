@@ -3,54 +3,195 @@
     windows_subsystem = "windows"
 )]
 
-//! Standalone native GPUI desktop JSONL / JSON viewer (`sparrow-jsonl`).
+//! Standalone native GPUI desktop JSONL / JSON viewer (`sparrow-jsonl`),
+//! styled with the JLine minimalist technical design system (`Light` default + `Dark`).
 //!
 //! Opens multi-GB JSONL and large single-JSON files instantaneously via mmap +
-//! background line indexing, renders a virtualized level-by-level lazy tree,
-//! supports streaming SIMD search (`Ctrl+F`), instant jump-to-line (`Ctrl+G`),
-//! drag-and-drop / native file picker (`Ctrl+O`), and separate floating OS
-//! preview windows for long values.
+//! background line indexing, renders a Neovim-style start page with recent files
+//! and a virtualized level-by-level lazy tree, supports streaming SIMD search
+//! (`/` / `Ctrl+F`), instant jump-to-line (`:` / `Ctrl+G`), drag-and-drop /
+//! native file picker (`Ctrl+O`) / inline path bar (`Ctrl+L`), and separate
+//! floating OS preview windows for long values.
 
-use std::path::PathBuf;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::TryRecvError;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
-    actions, div, prelude::*, px, size, App, AsyncApp, AsyncWindowContext, Context, Entity,
-    ExternalPaths, FocusHandle, Focusable, FontWeight, KeyBinding, KeyDownEvent,
-    PathPromptOptions, QuitMode, Render, SharedString, Task, TitlebarOptions, WeakEntity, Window,
-    WindowBounds, WindowOptions,
+    actions, canvas, div, point, prelude::*, px, size, App, AsyncApp, AsyncWindowContext, Context,
+    Entity, ExternalPaths, FocusHandle, Focusable, FontWeight, KeyBinding, KeyDownEvent,
+    MouseButton, PathBuilder, PathPromptOptions, QuitMode, Render, Rgba, SharedString,
+    Subscription, Task, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions,
 };
+use serde::{Deserialize, Serialize};
 
 use sparrow::json::{
     spawn_search, ByteSource, DetectedMode, DocumentMode, JsonDocument, SearchEvent, SearchHandle,
     SearchMatch, SearchOptions, SearchProgress,
 };
 use sparrow::ui::{
-    format_bytes, format_count, parse_line_number, JsonTreeView, Theme,
+    current_theme_mode, format_bytes, format_count, format_duration_ms, parse_line_number,
+    process_rss_bytes, shorten_home_path, JsonTreeEvent, JsonTreeView, Theme, ThemeGlobal,
+    ThemeMode,
 };
 
 actions!(
     sparrow_jsonl,
-    [Quit, OpenFile, OpenPath, ToggleSearch, ToggleJump, CollapseAll]
+    [Quit, OpenFile, OpenPath, FocusSearch, ToggleJump, CollapseAll]
 );
+
+const MAX_RECENT_FILES: usize = 8;
+const COPY_TOAST_DURATION: Duration = Duration::from_millis(1800);
+const MONO_FONT: &str = "monospace";
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PersistedState {
+    #[serde(default)]
+    theme: ThemeMode,
+    #[serde(default)]
+    recent_files: Vec<PathBuf>,
+}
+
+impl PersistedState {
+    fn load() -> Self {
+        state_file_path()
+            .map(|p| Self::load_from(&p))
+            .unwrap_or_default()
+    }
+
+    fn load_from(path: &Path) -> Self {
+        let Ok(raw) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        let mut parsed: Self = serde_json::from_str(&raw).unwrap_or_default();
+        parsed.recent_files.truncate(MAX_RECENT_FILES);
+        parsed
+    }
+
+    fn save(&self) {
+        if let Some(path) = state_file_path() {
+            let _ = self.save_to(&path);
+        }
+    }
+
+    fn save_to(&self, path: &Path) -> io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        fs::write(path, json)
+    }
+
+    fn record_recent_file(&mut self, path: PathBuf) {
+        self.recent_files.retain(|existing| existing != &path);
+        self.recent_files.insert(0, path);
+        self.recent_files.truncate(MAX_RECENT_FILES);
+    }
+}
+
+fn state_file_path() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+            let mut path = PathBuf::from(appdata);
+            path.push("sparrow");
+            path.push("jsonl_reader.json");
+            return Some(path);
+        }
+        home_dir().map(|mut home| {
+            home.push(".config");
+            home.push("sparrow");
+            home.push("jsonl_reader.json");
+            home
+        })
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+            let mut path = PathBuf::from(xdg);
+            path.push("sparrow");
+            path.push("jsonl_reader.json");
+            return Some(path);
+        }
+        home_dir().map(|mut home| {
+            home.push(".config");
+            home.push("sparrow");
+            home.push("jsonl_reader.json");
+            home
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RecentEntry {
+    path: PathBuf,
+    display_path: String,
+    size_label: String,
+    exists: bool,
+}
+
+fn build_recent_entries(paths: &[PathBuf]) -> Vec<RecentEntry> {
+    paths
+        .iter()
+        .take(MAX_RECENT_FILES)
+        .map(|path| {
+            let display_path = shorten_home_path(path);
+            match fs::metadata(path) {
+                Ok(meta) => RecentEntry {
+                    path: path.clone(),
+                    display_path,
+                    size_label: format_bytes(meta.len()),
+                    exists: true,
+                },
+                Err(_) => RecentEntry {
+                    path: path.clone(),
+                    display_path,
+                    size_label: "missing".to_string(),
+                    exists: false,
+                },
+            }
+        })
+        .collect()
+}
+
+fn step_start_index(current: usize, delta: isize, total: usize) -> usize {
+    if total == 0 {
+        return 0;
+    }
+    let cur = current.min(total - 1) as isize;
+    let total_i = total as isize;
+    ((cur + delta).rem_euclid(total_i)) as usize
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveBar {
     None,
     OpenPath,
     Jump,
-    Search,
 }
 
 struct SparrowJsonlApp {
     theme: Theme,
+    persisted: PersistedState,
+    recent_entries: Vec<RecentEntry>,
+    start_active_index: usize,
+
     focus_handle: FocusHandle,
     file_path: Option<PathBuf>,
     tree_view: Option<Entity<JsonTreeView>>,
+    _tree_event_sub: Option<Subscription>,
+    _tree_observe_sub: Option<Subscription>,
+    _theme_observe_sub: Subscription,
+
     open_error: Option<String>,
     picker_pending: bool,
     index_poll_task: Option<Task<()>>,
+
+    copy_toast: Option<String>,
+    copy_toast_task: Option<Task<()>>,
 
     active_bar: ActiveBar,
 
@@ -64,12 +205,16 @@ struct SparrowJsonlApp {
     jump_focus: FocusHandle,
 
     search_query: String,
+    search_submitted_query: Option<String>,
+    search_submitted_case_sensitive: bool,
     search_select_all: bool,
     search_case_sensitive: bool,
     search_matches: Vec<SearchMatch>,
     search_current: Option<usize>,
     search_progress: Option<SearchProgress>,
     search_error: Option<String>,
+    search_started_at: Option<Instant>,
+    search_elapsed: Option<Duration>,
     search_handle: Option<SearchHandle>,
     search_poll_task: Option<Task<()>>,
     search_focus: FocusHandle,
@@ -78,6 +223,7 @@ struct SparrowJsonlApp {
 impl SparrowJsonlApp {
     fn new(
         initial_path: Option<PathBuf>,
+        persisted: PersistedState,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -86,14 +232,33 @@ impl SparrowJsonlApp {
         let jump_focus = cx.focus_handle();
         let search_focus = cx.focus_handle();
 
+        let theme = Theme::for_mode(persisted.theme);
+        let recent_entries = build_recent_entries(&persisted.recent_files);
+
+        let theme_observe_sub = cx.observe_global::<ThemeGlobal>(|this, cx| {
+            let mode = current_theme_mode(cx);
+            if this.theme.mode != mode {
+                this.theme = Theme::for_mode(mode);
+                cx.notify();
+            }
+        });
+
         let mut app = Self {
-            theme: Theme::dark(),
+            theme,
+            persisted,
+            recent_entries,
+            start_active_index: 1, // Default active row: "Open JSONL File"
             focus_handle,
             file_path: None,
             tree_view: None,
+            _tree_event_sub: None,
+            _tree_observe_sub: None,
+            _theme_observe_sub: theme_observe_sub,
             open_error: None,
             picker_pending: false,
             index_poll_task: None,
+            copy_toast: None,
+            copy_toast_task: None,
             active_bar: ActiveBar::None,
             path_input: String::new(),
             path_select_all: false,
@@ -103,12 +268,16 @@ impl SparrowJsonlApp {
             jump_error: None,
             jump_focus,
             search_query: String::new(),
+            search_submitted_query: None,
+            search_submitted_case_sensitive: false,
             search_select_all: false,
             search_case_sensitive: false,
             search_matches: Vec::new(),
             search_current: None,
             search_progress: None,
             search_error: None,
+            search_started_at: None,
+            search_elapsed: None,
             search_handle: None,
             search_poll_task: None,
             search_focus,
@@ -123,6 +292,39 @@ impl SparrowJsonlApp {
         app
     }
 
+    fn persist_state_async(&self, cx: &Context<Self>) {
+        let snapshot = self.persisted.clone();
+        cx.background_executor()
+            .spawn(async move {
+                snapshot.save();
+            })
+            .detach();
+    }
+
+    fn toggle_theme(&mut self, cx: &mut Context<Self>) {
+        let next = self.theme.mode.toggled();
+        self.theme = Theme::for_mode(next);
+        self.persisted.theme = next;
+        cx.set_global(ThemeGlobal(next));
+        self.persist_state_async(cx);
+        cx.notify();
+    }
+
+    fn show_copy_toast(&mut self, message: String, cx: &mut Context<Self>) {
+        self.copy_toast = Some(message);
+        self.copy_toast_task = Some(cx.spawn(
+            async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                cx.background_executor().timer(COPY_TOAST_DURATION).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.copy_toast = None;
+                    this.copy_toast_task = None;
+                    cx.notify();
+                });
+            },
+        ));
+        cx.notify();
+    }
+
     fn current_document(&self, cx: &App) -> Option<JsonDocument> {
         self.tree_view
             .as_ref()
@@ -134,6 +336,22 @@ impl SparrowJsonlApp {
             tv.update(cx, |view, cx| view.focus_tree(window, cx));
         } else {
             window.focus(&self.focus_handle, cx);
+        }
+    }
+
+    fn start_row_count(&self) -> usize {
+        2 + self.recent_entries.len()
+    }
+
+    fn activate_start_row(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        match index {
+            0 => self.toggle_theme(cx),
+            1 => self.prompt_open_file(window, cx),
+            n => {
+                if let Some(entry) = self.recent_entries.get(n - 2).cloned() {
+                    self.open_file(entry.path, window, cx);
+                }
+            }
         }
     }
 
@@ -151,6 +369,7 @@ impl SparrowJsonlApp {
             Ok(s) => s,
             Err(err) => {
                 self.open_error = Some(format!("Failed to open {}: {err}", path.display()));
+                self.recent_entries = build_recent_entries(&self.persisted.recent_files);
                 cx.notify();
                 return;
             }
@@ -165,11 +384,18 @@ impl SparrowJsonlApp {
             }
         };
 
+        self.persisted.record_recent_file(path.clone());
+        self.recent_entries = build_recent_entries(&self.persisted.recent_files);
+        self.start_active_index = self
+            .start_active_index
+            .min(self.start_row_count().saturating_sub(1));
+        self.persist_state_async(cx);
+
         let file_name = path
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| path.display().to_string());
-        window.set_window_title(&format!("{file_name} — Sparrow JSONL"));
+        window.set_window_title(&format!("{file_name} — JSONL Reader"));
 
         let needs_poll = !doc.progress().is_complete;
         let doc_for_poll = doc.clone();
@@ -177,20 +403,52 @@ impl SparrowJsonlApp {
         if let Some(tv) = &self.tree_view {
             tv.update(cx, |view, cx| {
                 view.set_document(doc, cx);
+                view.set_search_query(None, self.search_case_sensitive, cx);
                 view.focus_tree(window, cx);
             });
         } else {
             let tv = cx.new(|cx| JsonTreeView::new(doc, cx));
+            let event_sub = cx.subscribe_in(
+                &tv,
+                window,
+                |this, _tv, ev: &JsonTreeEvent, window, cx| match ev {
+                    JsonTreeEvent::Copied(msg) => {
+                        let toast = if msg.is_empty() {
+                            "Copied JSON to clipboard".to_string()
+                        } else {
+                            msg.clone()
+                        };
+                        this.show_copy_toast(toast, cx);
+                    }
+                    JsonTreeEvent::FocusSearch => {
+                        this.focus_search(window, cx);
+                    }
+                    JsonTreeEvent::JumpToLine => {
+                        this.open_jump_bar(window, cx);
+                    }
+                },
+            );
+            let observe_sub = cx.observe(&tv, |_this, _tv, cx| {
+                cx.notify();
+            });
             tv.update(cx, |view, cx| view.focus_tree(window, cx));
+            self._tree_event_sub = Some(event_sub);
+            self._tree_observe_sub = Some(observe_sub);
             self.tree_view = Some(tv);
         }
 
         self.file_path = Some(path);
         self.active_bar = ActiveBar::None;
-        self.search_matches.clear();
+        self.search_query.clear();
+        self.search_submitted_query = None;
+        self.search_submitted_case_sensitive = false;
+        self.search_select_all = false;
+        self.search_matches = Vec::new();
         self.search_current = None;
         self.search_progress = None;
         self.search_error = None;
+        self.search_started_at = None;
+        self.search_elapsed = None;
 
         if needs_poll {
             self.start_index_polling(doc_for_poll, cx);
@@ -305,7 +563,6 @@ impl SparrowJsonlApp {
     }
 
     fn open_path_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.cancel_search();
         if self.path_input.is_empty() {
             if let Some(current) = &self.file_path {
                 self.path_input = current.display().to_string();
@@ -396,9 +653,15 @@ impl SparrowJsonlApp {
         }
 
         if !secondary && !mods.alt {
-            if let Some(ch_str) = event.keystroke.key_char.as_deref() {
+            let typed = if key == "space" {
+                Some(" ")
+            } else {
+                event.keystroke.key_char.as_deref()
+            };
+            if let Some(ch_str) = typed {
                 let printable: String = ch_str.chars().filter(|c| !c.is_control()).collect();
                 if !printable.is_empty() {
+                    window.prevent_default();
                     cx.stop_propagation();
                     if self.path_select_all {
                         self.path_input.clear();
@@ -411,6 +674,17 @@ impl SparrowJsonlApp {
         }
     }
 
+    fn open_jump_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tree_view.is_none() {
+            return;
+        }
+        self.active_bar = ActiveBar::Jump;
+        self.jump_error = None;
+        self.jump_select_all = !self.jump_input.is_empty();
+        window.focus(&self.jump_focus, cx);
+        cx.notify();
+    }
+
     fn toggle_jump_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.tree_view.is_none() {
             return;
@@ -418,36 +692,22 @@ impl SparrowJsonlApp {
         if self.active_bar == ActiveBar::Jump {
             self.close_active_bar(window, cx);
         } else {
-            self.cancel_search();
-            self.active_bar = ActiveBar::Jump;
-            self.jump_error = None;
-            self.jump_select_all = !self.jump_input.is_empty();
-            window.focus(&self.jump_focus, cx);
-            cx.notify();
+            self.open_jump_bar(window, cx);
         }
     }
 
-    fn toggle_search_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.tree_view.is_none() {
             return;
         }
-        if self.active_bar == ActiveBar::Search {
-            self.close_active_bar(window, cx);
-        } else {
-            self.active_bar = ActiveBar::Search;
-            self.search_select_all = !self.search_query.is_empty();
-            window.focus(&self.search_focus, cx);
-            if !self.search_query.is_empty() && self.search_handle.is_none() {
-                self.restart_search(cx);
-            }
-            cx.notify();
-        }
+        self.active_bar = ActiveBar::None;
+        self.jump_error = None;
+        self.search_select_all = !self.search_query.is_empty();
+        window.focus(&self.search_focus, cx);
+        cx.notify();
     }
 
     fn close_active_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_bar == ActiveBar::Search {
-            self.cancel_search();
-        }
         self.active_bar = ActiveBar::None;
         self.jump_error = None;
         self.focus_primary(window, cx);
@@ -573,23 +833,55 @@ impl SparrowJsonlApp {
         self.search_poll_task = None;
     }
 
-    fn restart_search(&mut self, cx: &mut Context<Self>) {
+    fn sync_tree_search_query(&self, cx: &mut Context<Self>) {
+        if let Some(tv) = &self.tree_view {
+            let query = self.search_submitted_query.clone();
+            let case_sensitive = self.search_submitted_case_sensitive;
+            tv.update(cx, |view, cx| {
+                view.set_search_query(query, case_sensitive, cx);
+            });
+        }
+    }
+
+    fn clear_search(&mut self, cx: &mut Context<Self>) {
         self.cancel_search();
-        self.search_matches.clear();
+        self.search_submitted_query = None;
+        self.search_matches = Vec::new();
         self.search_current = None;
         self.search_progress = None;
         self.search_error = None;
+        self.search_started_at = None;
+        self.search_elapsed = None;
+        self.sync_tree_search_query(cx);
+        cx.notify();
+    }
+
+    fn restart_search(&mut self, cx: &mut Context<Self>) {
+        self.cancel_search();
+        self.search_matches = Vec::new();
+        self.search_current = None;
+        self.search_progress = None;
+        self.search_error = None;
+        self.search_started_at = None;
+        self.search_elapsed = None;
 
         if self.search_query.is_empty() {
+            self.search_submitted_query = None;
+            self.sync_tree_search_query(cx);
             cx.notify();
             return;
         }
+
+        self.search_submitted_query = Some(self.search_query.clone());
+        self.search_submitted_case_sensitive = self.search_case_sensitive;
+        self.sync_tree_search_query(cx);
 
         let Some(doc) = self.current_document(cx) else {
             cx.notify();
             return;
         };
 
+        self.search_started_at = Some(Instant::now());
         let options = SearchOptions {
             case_sensitive: self.search_case_sensitive,
             max_results: Some(10_000),
@@ -601,7 +893,7 @@ impl SparrowJsonlApp {
         self.search_poll_task = Some(cx.spawn(
             async move |this: WeakEntity<Self>, cx: &mut AsyncApp| loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(30))
+                    .timer(Duration::from_millis(20))
                     .await;
 
                 let keep_going = this.update(cx, |this, cx| this.drain_search_events(cx));
@@ -631,6 +923,9 @@ impl SparrowJsonlApp {
                         if was_empty && !self.search_matches.is_empty() {
                             self.search_current = Some(0);
                             jump_to_first = true;
+                            if let Some(started) = self.search_started_at {
+                                self.search_elapsed = Some(started.elapsed());
+                            }
                         }
                         changed = true;
                     }
@@ -640,12 +935,18 @@ impl SparrowJsonlApp {
                     }
                     Ok(SearchEvent::Finished(progress)) => {
                         self.search_progress = Some(progress);
+                        if let Some(started) = self.search_started_at {
+                            self.search_elapsed = Some(started.elapsed());
+                        }
                         finished = true;
                         changed = true;
                         break;
                     }
                     Ok(SearchEvent::Error(err)) => {
                         self.search_error = Some(err);
+                        if let Some(started) = self.search_started_at {
+                            self.search_elapsed = Some(started.elapsed());
+                        }
                         finished = true;
                         changed = true;
                         break;
@@ -720,29 +1021,44 @@ impl SparrowJsonlApp {
         let secondary = mods.control || mods.platform;
 
         if key == "escape" {
+            window.prevent_default();
             cx.stop_propagation();
-            self.close_active_bar(window, cx);
+            self.search_select_all = false;
+            self.focus_primary(window, cx);
+            cx.notify();
             return;
         }
         if key == "enter" {
+            window.prevent_default();
             cx.stop_propagation();
-            self.step_search_match(!mods.shift, cx);
+            if self.search_query.is_empty() {
+                self.clear_search(cx);
+            } else if self.search_submitted_query.as_deref() != Some(self.search_query.as_str())
+                || self.search_submitted_case_sensitive != self.search_case_sensitive
+            {
+                self.restart_search(cx);
+            } else {
+                self.step_search_match(!mods.shift, cx);
+            }
             return;
         }
         if secondary && key.eq_ignore_ascii_case("a") {
+            window.prevent_default();
             cx.stop_propagation();
             self.search_select_all = !self.search_query.is_empty();
             cx.notify();
             return;
         }
         if secondary && key.eq_ignore_ascii_case("u") {
+            window.prevent_default();
             cx.stop_propagation();
             self.search_query.clear();
             self.search_select_all = false;
-            self.restart_search(cx);
+            cx.notify();
             return;
         }
         if secondary && key.eq_ignore_ascii_case("v") {
+            window.prevent_default();
             cx.stop_propagation();
             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                 let single_line = text.replace(['\r', '\n'], " ");
@@ -751,84 +1067,156 @@ impl SparrowJsonlApp {
                     self.search_select_all = false;
                 }
                 self.search_query.push_str(&single_line);
-                self.restart_search(cx);
+                cx.notify();
             }
             return;
         }
         if key == "backspace" {
+            window.prevent_default();
             cx.stop_propagation();
             if self.search_select_all {
                 self.search_query.clear();
                 self.search_select_all = false;
-                self.restart_search(cx);
+                cx.notify();
             } else if self.search_query.pop().is_some() {
-                self.restart_search(cx);
+                cx.notify();
             }
             return;
         }
 
         if !secondary && !mods.alt {
-            if let Some(ch_str) = event.keystroke.key_char.as_deref() {
+            let typed = if key == "space" {
+                Some(" ")
+            } else {
+                event.keystroke.key_char.as_deref()
+            };
+            if let Some(ch_str) = typed {
                 let printable: String = ch_str.chars().filter(|c| !c.is_control()).collect();
                 if !printable.is_empty() {
+                    window.prevent_default();
                     cx.stop_propagation();
                     if self.search_select_all {
                         self.search_query.clear();
                         self.search_select_all = false;
                     }
                     self.search_query.push_str(&printable);
-                    self.restart_search(cx);
+                    cx.notify();
                 }
             }
         }
     }
 
-    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = self.theme;
-        let doc = self.current_document(cx);
-        let has_doc = doc.is_some();
+    fn handle_root_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_bar != ActiveBar::None {
+            return;
+        }
 
-        let file_label = self
-            .file_path
-            .as_ref()
-            .and_then(|p| p.file_name())
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "Sparrow JSONL".to_string());
+        let key = event.keystroke.key.as_str();
+        let mods = &event.keystroke.modifiers;
+        let secondary = mods.control || mods.platform;
+        if secondary || mods.alt {
+            return;
+        }
 
-        let (mode_badge, size_badge, lines_badge, indexing_badge) = match doc {
-            Some(ref d) => {
-                let mode = match d.detected_mode() {
-                    DetectedMode::Jsonl => "JSONL",
-                    DetectedMode::SingleJson => "JSON",
-                };
-                let prog = d.progress();
-                let size_str = format_bytes(d.source().len());
-                let count = d.line_count();
-                let lines_str = if count == 1 {
-                    "1 line".to_string()
-                } else {
-                    format!("{} lines", format_count(count))
-                };
-                let idx_str = if !prog.is_complete && !prog.cancelled && d.error().is_none() {
-                    Some(format!("Indexing {:.0}%…", prog.fraction() * 100.0))
-                } else {
-                    None
-                };
-                (Some(mode), Some(size_str), Some(lines_str), idx_str)
+        // Start Page Neovim-style keyboard navigation.
+        if self.tree_view.is_none() {
+            let total = self.start_row_count();
+            match key {
+                "j" | "down" => {
+                    cx.stop_propagation();
+                    self.start_active_index = step_start_index(self.start_active_index, 1, total);
+                    cx.notify();
+                    return;
+                }
+                "k" | "up" => {
+                    cx.stop_propagation();
+                    self.start_active_index = step_start_index(self.start_active_index, -1, total);
+                    cx.notify();
+                    return;
+                }
+                "enter" => {
+                    cx.stop_propagation();
+                    self.activate_start_row(self.start_active_index, window, cx);
+                    return;
+                }
+                _ => {}
             }
-            None => (None, None, None, None),
+
+            if let Some(ch_str) = event.keystroke.key_char.as_deref() {
+                if let Some(ch) = ch_str.chars().next() {
+                    if ch_str.len() == 1 && ('1'..='8').contains(&ch) {
+                        let idx = (ch as u8 - b'1') as usize;
+                        if let Some(entry) = self.recent_entries.get(idx).cloned() {
+                            cx.stop_propagation();
+                            self.start_active_index = 2 + idx;
+                            self.open_file(entry.path, window, cx);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        // Reader screen fallback shortcuts when root has focus (tree also emits these).
+        if !self.search_focus.is_focused(window) {
+            if key == "/" || event.keystroke.key_char.as_deref() == Some("/") {
+                cx.stop_propagation();
+                self.focus_search(window, cx);
+            } else if event.keystroke.key_char.as_deref() == Some(":") {
+                cx.stop_propagation();
+                self.open_jump_bar(window, cx);
+            }
+        }
+    }
+
+    fn render_reader_toolbar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let search_focused = self.search_focus.is_focused(window);
+        let has_query = !self.search_query.is_empty();
+        let has_submitted_search = self.search_submitted_query.is_some();
+        let total = self.search_matches.len();
+
+        let (match_text, match_color) = if let Some(err) = &self.search_error {
+            (format!("Error: {err}"), t.invalid_text)
+        } else if total > 0 {
+            let cur = self.search_current.map(|c| c + 1).unwrap_or(0);
+            let base = format!("{} / {} matches", format_count(cur), format_count(total));
+            let text = match self.search_progress {
+                Some(p) if !p.is_complete => format!("{base} · {:.0}%", p.fraction() * 100.0),
+                _ => base,
+            };
+            (text, t.accent)
+        } else if self
+            .search_progress
+            .is_some_and(|p| p.is_complete && !p.cancelled)
+        {
+            ("No matches".to_string(), t.text_secondary)
+        } else {
+            let text = match self.search_progress {
+                Some(p) if !p.is_complete => format!("Searching… {:.0}%", p.fraction() * 100.0),
+                _ => "Searching…".to_string(),
+            };
+            (text, t.text_secondary)
         };
+
+        let elapsed_label = self.search_elapsed.map(format_duration_ms);
 
         div()
             .flex()
             .items_center()
             .justify_between()
-            .gap_3()
-            .px_3()
+            .gap_4()
+            .px_4()
             .py_2()
             .bg(t.bg_toolbar)
             .border_b_1()
-            .border_color(t.border_subtle)
+            .border_color(t.border_default)
+            // Left group: always-visible Searchbar + Match Counter Pill + Elapsed Timing
             .child(
                 div()
                     .flex()
@@ -838,186 +1226,338 @@ impl SparrowJsonlApp {
                     .min_w_0()
                     .child(
                         div()
-                            .truncate()
-                            .text_size(px(13.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.text_primary)
-                            .child(file_label),
+                            .id("toolbar-search-box")
+                            .track_focus(&self.search_focus)
+                            .on_key_down(cx.listener(Self::handle_search_key_down))
+                            .w(px(360.0))
+                            .h(px(34.0))
+                            .px_2()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .rounded(px(4.0))
+                            .bg(t.bg_input)
+                            .border_1()
+                            .border_color(if search_focused {
+                                t.border_focus
+                            } else {
+                                t.border_default
+                            })
+                            .cursor_text()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _ev, window, cx| {
+                                    if this.search_focus.is_focused(window) {
+                                        this.search_select_all = false;
+                                        cx.notify();
+                                    } else {
+                                        this.active_bar = ActiveBar::None;
+                                        this.jump_error = None;
+                                        this.search_select_all = false;
+                                        window.focus(&this.search_focus, cx);
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                            .child(render_search_icon(t.text_secondary))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(12.5))
+                                    .child(if self.search_query.is_empty() {
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .truncate()
+                                            .when(search_focused, |d| {
+                                                d.child(
+                                                    div()
+                                                        .text_color(t.text_primary)
+                                                        .child("|"),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_color(t.text_muted)
+                                                    .child("Search keys, values..."),
+                                            )
+                                    } else {
+                                        let display = if search_focused {
+                                            format!("{}|", self.search_query)
+                                        } else {
+                                            self.search_query.clone()
+                                        };
+                                        div()
+                                            .truncate()
+                                            .px(px(2.0))
+                                            .rounded(px(2.0))
+                                            .bg(if self.search_select_all {
+                                                t.bg_secondary_container
+                                            } else {
+                                                t.bg_input
+                                            })
+                                            .text_color(if self.search_select_all {
+                                                t.text_on_secondary_container
+                                            } else {
+                                                t.text_primary
+                                            })
+                                            .child(display)
+                                    }),
+                            )
+                            .when(has_query, |box_div| {
+                                box_div.child(
+                                    div()
+                                        .id("toolbar-search-clear-btn")
+                                        .flex_shrink_0()
+                                        .px(px(4.0))
+                                        .py(px(1.0))
+                                        .rounded(px(2.0))
+                                        .cursor_pointer()
+                                        .text_size(px(13.0))
+                                        .text_color(t.text_muted)
+                                        .hover(|s| s.text_color(t.text_primary).bg(t.bg_chip))
+                                        .on_click(cx.listener(|this, _ev, window, cx| {
+                                            cx.stop_propagation();
+                                            this.search_query.clear();
+                                            this.search_select_all = false;
+                                            this.clear_search(cx);
+                                            window.focus(&this.search_focus, cx);
+                                        }))
+                                        .child("×"),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("toolbar-search-case-btn")
+                                    .flex_shrink_0()
+                                    .px(px(5.0))
+                                    .py(px(2.0))
+                                    .rounded(px(2.0))
+                                    .cursor_pointer()
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .bg(if self.search_case_sensitive {
+                                        t.bg_secondary_container
+                                    } else {
+                                        t.bg_chip
+                                    })
+                                    .text_color(if self.search_case_sensitive {
+                                        t.text_on_secondary_container
+                                    } else {
+                                        t.text_secondary
+                                    })
+                                    .hover(|s| s.text_color(t.text_primary))
+                                    .on_click(cx.listener(|this, _ev, window, cx| {
+                                        cx.stop_propagation();
+                                        this.search_case_sensitive = !this.search_case_sensitive;
+                                        if this.search_submitted_query.is_some()
+                                            && this.search_submitted_query.as_deref()
+                                                == Some(this.search_query.as_str())
+                                        {
+                                            this.restart_search(cx);
+                                        } else {
+                                            cx.notify();
+                                        }
+                                        window.focus(&this.search_focus, cx);
+                                    }))
+                                    .child("Aa"),
+                            )
+                            .child(
+                                div()
+                                    .id("toolbar-search-slash-chip")
+                                    .flex_shrink_0()
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(2.0))
+                                    .cursor_pointer()
+                                    .bg(t.bg_chip)
+                                    .hover(|s| s.bg(t.bg_row_selected))
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(11.5))
+                                    .text_color(t.text_secondary)
+                                    .on_click(cx.listener(|this, _ev, window, cx| {
+                                        cx.stop_propagation();
+                                        if this.search_query.is_empty() {
+                                            this.focus_search(window, cx);
+                                        } else if this.search_submitted_query.as_deref()
+                                            != Some(this.search_query.as_str())
+                                            || this.search_submitted_case_sensitive
+                                                != this.search_case_sensitive
+                                        {
+                                            this.restart_search(cx);
+                                        } else {
+                                            this.step_search_match(true, cx);
+                                        }
+                                    }))
+                                    .child("/"),
+                            ),
                     )
-                    .when_some(mode_badge, |row, mode| {
-                        row.child(
+                    .when(has_submitted_search, |left| {
+                        left.child(
                             div()
+                                .h(px(34.0))
+                                .px_2()
+                                .flex()
+                                .items_center()
+                                .gap_1()
                                 .flex_shrink_0()
-                                .px(px(6.0))
-                                .py(px(2.0))
                                 .rounded(px(4.0))
-                                .bg(t.bg_badge)
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(t.accent)
-                                .child(mode),
+                                .bg(t.bg_surface)
+                                .border_1()
+                                .border_color(t.border_default)
+                                .child(
+                                    div()
+                                        .pr_1()
+                                        .font_family(MONO_FONT)
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(match_color)
+                                        .child(match_text),
+                                )
+                                .child(
+                                    div()
+                                        .id("toolbar-search-prev-btn")
+                                        .w(px(24.0))
+                                        .h(px(24.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(px(2.0))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(t.bg_chip))
+                                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                                            this.step_search_match(false, cx);
+                                        }))
+                                        .child(render_chevron_up_icon(t.text_secondary)),
+                                )
+                                .child(
+                                    div()
+                                        .id("toolbar-search-next-btn")
+                                        .w(px(24.0))
+                                        .h(px(24.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(px(2.0))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(t.bg_chip))
+                                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                                            this.step_search_match(true, cx);
+                                        }))
+                                        .child(render_chevron_down_icon(t.text_secondary)),
+                                ),
                         )
-                    })
-                    .when_some(size_badge, |row, sz| {
-                        row.child(
-                            div()
-                                .flex_shrink_0()
-                                .text_size(px(11.5))
-                                .text_color(t.text_secondary)
-                                .child(sz),
-                        )
-                    })
-                    .when_some(lines_badge, |row, lines| {
-                        row.child(
-                            div()
-                                .flex_shrink_0()
-                                .text_size(px(11.5))
-                                .text_color(t.text_muted)
-                                .child(format!("· {lines}")),
-                        )
-                    })
-                    .when_some(indexing_badge, |row, status| {
-                        row.child(
-                            div()
-                                .flex_shrink_0()
-                                .px(px(7.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .bg(t.bg_button_accent)
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(t.text_primary)
-                                .child(status),
-                        )
+                        .when_some(elapsed_label, |left, timing| {
+                            left.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.text_primary)
+                                    .child(timing),
+                            )
+                        })
                     }),
             )
+            // Right group: Copy Toast + Open + Collapse All + Theme Toggle
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
                     .flex_shrink_0()
+                    .when_some(self.copy_toast.clone(), |right, toast| {
+                        right.child(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .rounded(px(2.0))
+                                .bg(t.bg_button_primary)
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.text_on_primary)
+                                .child(toast),
+                        )
+                    })
                     .child(
                         div()
                             .id("toolbar-open-btn")
-                            .px(px(10.0))
-                            .py(px(4.0))
-                            .rounded(px(5.0))
+                            .h(px(34.0))
+                            .px_3()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .rounded(px(4.0))
                             .cursor_pointer()
-                            .bg(t.bg_button_accent)
-                            .hover(|s| s.bg(t.bg_button_accent_hover))
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::MEDIUM)
+                            .bg(t.bg_surface)
+                            .border_1()
+                            .border_color(t.border_default)
+                            .hover(|s| s.bg(t.bg_button_hover).border_color(t.border_strong))
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.text_primary)
                             .on_click(cx.listener(|this, _ev, window, cx| {
                                 this.prompt_open_file(window, cx);
                             }))
+                            .child(render_file_icon(t.text_primary))
                             .child(if self.picker_pending {
                                 "Opening…"
                             } else {
-                                "Open File"
+                                "Open"
                             }),
                     )
                     .child(
                         div()
-                            .id("toolbar-open-path-btn")
-                            .px(px(9.0))
-                            .py(px(4.0))
-                            .rounded(px(5.0))
+                            .id("toolbar-collapse-btn")
+                            .h(px(34.0))
+                            .px_3()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .rounded(px(4.0))
                             .cursor_pointer()
+                            .bg(t.bg_surface)
                             .border_1()
-                            .border_color(if self.active_bar == ActiveBar::OpenPath {
-                                t.border_focus
-                            } else {
-                                t.border_default
-                            })
-                            .bg(if self.active_bar == ActiveBar::OpenPath {
-                                t.bg_button_accent
-                            } else {
-                                t.bg_button
-                            })
-                            .hover(|s| s.bg(t.bg_button_hover))
-                            .text_size(px(11.5))
+                            .border_color(t.border_default)
+                            .hover(|s| s.bg(t.bg_button_hover).border_color(t.border_strong))
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.text_primary)
-                            .on_click(cx.listener(|this, _ev, window, cx| {
-                                this.toggle_path_bar(window, cx);
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.collapse_all(cx);
                             }))
-                            .child("Path (Ctrl+L)"),
+                            .child(render_collapse_icon(t.text_primary))
+                            .child("Collapse All"),
                     )
-                    .when(has_doc, |btns| {
-                        let jump_active = self.active_bar == ActiveBar::Jump;
-                        let search_active = self.active_bar == ActiveBar::Search;
-                        btns.child(
-                            div()
-                                .id("toolbar-jump-btn")
-                                .px(px(9.0))
-                                .py(px(4.0))
-                                .rounded(px(5.0))
-                                .cursor_pointer()
-                                .border_1()
-                                .border_color(if jump_active {
-                                    t.border_focus
-                                } else {
-                                    t.border_default
-                                })
-                                .bg(if jump_active {
-                                    t.bg_button_accent
-                                } else {
-                                    t.bg_button
-                                })
-                                .hover(|s| s.bg(t.bg_button_hover))
-                                .text_size(px(11.5))
-                                .text_color(t.text_primary)
-                                .on_click(cx.listener(|this, _ev, window, cx| {
-                                    this.toggle_jump_bar(window, cx);
-                                }))
-                                .child("Jump (Ctrl+G)"),
-                        )
-                        .child(
-                            div()
-                                .id("toolbar-search-btn")
-                                .px(px(9.0))
-                                .py(px(4.0))
-                                .rounded(px(5.0))
-                                .cursor_pointer()
-                                .border_1()
-                                .border_color(if search_active {
-                                    t.border_focus
-                                } else {
-                                    t.border_default
-                                })
-                                .bg(if search_active {
-                                    t.bg_button_accent
-                                } else {
-                                    t.bg_button
-                                })
-                                .hover(|s| s.bg(t.bg_button_hover))
-                                .text_size(px(11.5))
-                                .text_color(t.text_primary)
-                                .on_click(cx.listener(|this, _ev, window, cx| {
-                                    this.toggle_search_bar(window, cx);
-                                }))
-                                .child("Search (Ctrl+F)"),
-                        )
-                        .child(
-                            div()
-                                .id("toolbar-collapse-btn")
-                                .px(px(9.0))
-                                .py(px(4.0))
-                                .rounded(px(5.0))
-                                .cursor_pointer()
-                                .border_1()
-                                .border_color(t.border_default)
-                                .bg(t.bg_button)
-                                .hover(|s| s.bg(t.bg_button_hover))
-                                .text_size(px(11.5))
-                                .text_color(t.text_secondary)
-                                .on_click(cx.listener(|this, _ev, _window, cx| {
-                                    this.collapse_all(cx);
-                                }))
-                                .child("Collapse All"),
-                        )
-                    }),
+                    .child(
+                        div()
+                            .id("toolbar-theme-btn")
+                            .h(px(34.0))
+                            .px_3()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .rounded(px(4.0))
+                            .cursor_pointer()
+                            .bg(t.bg_surface)
+                            .border_1()
+                            .border_color(t.border_default)
+                            .hover(|s| s.bg(t.bg_button_hover).border_color(t.border_strong))
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.text_primary)
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.toggle_theme(cx);
+                            }))
+                            .child(render_theme_icon(t.accent))
+                            .child(t.mode.label()),
+                    ),
             )
     }
 
@@ -1031,15 +1571,15 @@ impl SparrowJsonlApp {
             .flex()
             .items_center()
             .gap_2()
-            .px_3()
+            .px_4()
             .py(px(6.0))
-            .bg(t.bg_elevated)
+            .bg(t.bg_toolbar)
             .border_b_1()
             .border_color(t.border_default)
             .child(
                 div()
                     .text_size(px(12.0))
-                    .font_weight(FontWeight::MEDIUM)
+                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(t.text_secondary)
                     .child("File Path:"),
             )
@@ -1048,7 +1588,7 @@ impl SparrowJsonlApp {
                     .id("open-path-input-box")
                     .flex_1()
                     .min_w_0()
-                    .h(px(26.0))
+                    .h(px(28.0))
                     .px_2()
                     .flex()
                     .items_center()
@@ -1056,12 +1596,17 @@ impl SparrowJsonlApp {
                     .bg(t.bg_input)
                     .border_1()
                     .border_color(t.border_focus)
-                    .font_family("monospace")
+                    .font_family(MONO_FONT)
                     .text_size(px(12.5))
                     .overflow_hidden()
-                    .on_click(cx.listener(|this, _ev, window, cx| {
-                        window.focus(&this.path_focus, cx);
-                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev, window, cx| {
+                            this.path_select_all = false;
+                            window.focus(&this.path_focus, cx);
+                            cx.notify();
+                        }),
+                    )
                     .child(if self.path_input.is_empty() {
                         div()
                             .truncate()
@@ -1073,26 +1618,30 @@ impl SparrowJsonlApp {
                             .px(px(2.0))
                             .rounded(px(2.0))
                             .bg(if self.path_select_all {
-                                t.bg_button_accent
+                                t.bg_secondary_container
                             } else {
                                 t.bg_input
                             })
-                            .text_color(t.text_primary)
+                            .text_color(if self.path_select_all {
+                                t.text_on_secondary_container
+                            } else {
+                                t.text_primary
+                            })
                             .child(format!("{}|", self.path_input))
                     }),
             )
             .child(
                 div()
                     .id("open-path-go-btn")
-                    .px(px(10.0))
+                    .px(px(12.0))
                     .py(px(4.0))
                     .rounded(px(4.0))
                     .cursor_pointer()
-                    .bg(t.bg_button_accent)
-                    .hover(|s| s.bg(t.bg_button_accent_hover))
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(t.text_primary)
+                    .bg(t.bg_button_primary)
+                    .hover(|s| s.bg(t.bg_button_primary_hover))
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.text_on_primary)
                     .on_click(cx.listener(|this, _ev, window, cx| {
                         this.submit_open_path(window, cx);
                     }))
@@ -1100,6 +1649,7 @@ impl SparrowJsonlApp {
             )
             .child(
                 div()
+                    .font_family(MONO_FONT)
                     .text_size(px(11.0))
                     .text_color(t.text_muted)
                     .child("Enter to open · Esc to close"),
@@ -1111,7 +1661,9 @@ impl SparrowJsonlApp {
                     .py(px(2.0))
                     .rounded(px(4.0))
                     .cursor_pointer()
-                    .bg(t.bg_button)
+                    .bg(t.bg_surface)
+                    .border_1()
+                    .border_color(t.border_default)
                     .hover(|s| s.bg(t.bg_button_hover))
                     .text_size(px(12.0))
                     .text_color(t.text_secondary)
@@ -1136,15 +1688,15 @@ impl SparrowJsonlApp {
             .flex()
             .items_center()
             .gap_2()
-            .px_3()
+            .px_4()
             .py(px(6.0))
-            .bg(t.bg_elevated)
+            .bg(t.bg_toolbar)
             .border_b_1()
             .border_color(t.border_default)
             .child(
                 div()
                     .text_size(px(12.0))
-                    .font_weight(FontWeight::MEDIUM)
+                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(t.text_secondary)
                     .child("Go to Line:"),
             )
@@ -1152,7 +1704,7 @@ impl SparrowJsonlApp {
                 div()
                     .id("jump-input-box")
                     .w(px(180.0))
-                    .h(px(26.0))
+                    .h(px(28.0))
                     .px_2()
                     .flex()
                     .items_center()
@@ -1164,11 +1716,16 @@ impl SparrowJsonlApp {
                     } else {
                         t.border_focus
                     })
-                    .font_family("monospace")
+                    .font_family(MONO_FONT)
                     .text_size(px(12.5))
-                    .on_click(cx.listener(|this, _ev, window, cx| {
-                        window.focus(&this.jump_focus, cx);
-                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev, window, cx| {
+                            this.jump_select_all = false;
+                            window.focus(&this.jump_focus, cx);
+                            cx.notify();
+                        }),
+                    )
                     .child(if self.jump_input.is_empty() {
                         div()
                             .text_color(t.text_muted)
@@ -1178,26 +1735,30 @@ impl SparrowJsonlApp {
                             .px(px(2.0))
                             .rounded(px(2.0))
                             .bg(if self.jump_select_all {
-                                t.bg_button_accent
+                                t.bg_secondary_container
                             } else {
                                 t.bg_input
                             })
-                            .text_color(t.text_primary)
+                            .text_color(if self.jump_select_all {
+                                t.text_on_secondary_container
+                            } else {
+                                t.text_primary
+                            })
                             .child(format!("{}|", self.jump_input))
                     }),
             )
             .child(
                 div()
                     .id("jump-go-btn")
-                    .px(px(10.0))
+                    .px(px(12.0))
                     .py(px(4.0))
                     .rounded(px(4.0))
                     .cursor_pointer()
-                    .bg(t.bg_button_accent)
-                    .hover(|s| s.bg(t.bg_button_accent_hover))
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(t.text_primary)
+                    .bg(t.bg_button_primary)
+                    .hover(|s| s.bg(t.bg_button_primary_hover))
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.text_on_primary)
                     .on_click(cx.listener(|this, _ev, window, cx| {
                         this.submit_jump(window, cx);
                     }))
@@ -1206,7 +1767,7 @@ impl SparrowJsonlApp {
             .when_some(self.jump_error.clone(), |bar, err| {
                 bar.child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(12.0))
                         .text_color(t.invalid_text)
                         .child(err),
                 )
@@ -1214,6 +1775,7 @@ impl SparrowJsonlApp {
             .child(div().flex_1())
             .child(
                 div()
+                    .font_family(MONO_FONT)
                     .text_size(px(11.0))
                     .text_color(t.text_muted)
                     .child("Enter to jump · Esc to close"),
@@ -1225,7 +1787,9 @@ impl SparrowJsonlApp {
                     .py(px(2.0))
                     .rounded(px(4.0))
                     .cursor_pointer()
-                    .bg(t.bg_button)
+                    .bg(t.bg_surface)
+                    .border_1()
+                    .border_color(t.border_default)
                     .hover(|s| s.bg(t.bg_button_hover))
                     .text_size(px(12.0))
                     .text_color(t.text_secondary)
@@ -1236,220 +1800,252 @@ impl SparrowJsonlApp {
             )
     }
 
-    fn render_search_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_start_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
-        let total = self.search_matches.len();
+        let has_recents = !self.recent_entries.is_empty();
+        let active = self.start_active_index;
 
-        let status_text = if let Some(err) = &self.search_error {
-            format!("Error: {err}")
-        } else if self.search_query.is_empty() {
-            "Type to search…".to_string()
-        } else {
-            let count_part = if total > 0 {
-                let cur = self.search_current.map(|c| c + 1).unwrap_or(0);
-                format!("{} / {} matches", format_count(cur), format_count(total))
-            } else if self
-                .search_progress
-                .is_some_and(|p| p.is_complete && !p.cancelled)
-            {
-                "No matches".to_string()
-            } else {
-                "Searching…".to_string()
-            };
-
-            match self.search_progress {
-                Some(p) if !p.is_complete => {
-                    format!("{count_part} · {:.0}%", p.fraction() * 100.0)
-                }
-                _ => count_part,
-            }
-        };
-
-        let status_color = if self.search_error.is_some() {
-            t.invalid_text
-        } else if total > 0 {
-            t.success
-        } else {
-            t.text_secondary
-        };
-
-        div()
-            .id("search-bar")
-            .track_focus(&self.search_focus)
-            .on_key_down(cx.listener(Self::handle_search_key_down))
+        let mut column = div()
+            .w_full()
+            .max_w(px(512.0))
             .flex()
+            .flex_col()
             .items_center()
-            .gap_2()
-            .px_3()
-            .py(px(6.0))
-            .bg(t.bg_elevated)
-            .border_b_1()
-            .border_color(t.border_default)
+            .gap(if has_recents { px(16.0) } else { px(24.0) })
+            // Geometric Line-Art Logo Mark + Heading
             .child(
                 div()
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(t.text_secondary)
-                    .child("Search:"),
-            )
-            .child(
-                div()
-                    .id("search-input-box")
-                    .w(px(320.0))
-                    .h(px(26.0))
-                    .px_2()
                     .flex()
+                    .flex_col()
                     .items_center()
-                    .justify_between()
-                    .rounded(px(4.0))
-                    .bg(t.bg_input)
-                    .border_1()
-                    .border_color(t.border_focus)
-                    .font_family("monospace")
-                    .text_size(px(12.5))
-                    .overflow_hidden()
-                    .on_click(cx.listener(|this, _ev, window, cx| {
-                        window.focus(&this.search_focus, cx);
-                    }))
-                    .child(if self.search_query.is_empty() {
+                    .gap_3()
+                    .child(render_logo_mark(t))
+                    .child(
                         div()
-                            .truncate()
-                            .text_color(t.text_muted)
-                            .child("Substring search across file…")
-                    } else {
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .px(px(2.0))
-                            .rounded(px(2.0))
-                            .bg(if self.search_select_all {
-                                t.bg_button_accent
-                            } else {
-                                t.bg_input
-                            })
+                            .font_family(MONO_FONT)
+                            .text_size(px(24.0))
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.text_primary)
-                            .child(format!("{}|", self.search_query))
-                    })
-                    .when(!self.search_query.is_empty(), |box_div| {
-                        box_div.child(
-                            div()
-                                .id("search-clear-btn")
-                                .flex_shrink_0()
-                                .pl_1()
-                                .cursor_pointer()
-                                .text_color(t.text_muted)
-                                .hover(|s| s.text_color(t.text_primary))
-                                .on_click(cx.listener(|this, _ev, window, cx| {
-                                    cx.stop_propagation();
-                                    this.search_query.clear();
-                                    this.search_select_all = false;
-                                    this.restart_search(cx);
-                                    window.focus(&this.search_focus, cx);
-                                }))
-                                .child("×"),
-                        )
-                    }),
+                            .child("JSONL Reader"),
+                    ),
             )
+            // 1px hairline divider
+            .child(div().w_full().h(px(1.0)).bg(t.border_strong))
+            // Neovim Actions: Change Theme + Open JSONL File + Drop Hint
             .child(
                 div()
-                    .id("search-case-btn")
-                    .px(px(7.0))
-                    .py(px(3.0))
-                    .rounded(px(4.0))
-                    .cursor_pointer()
-                    .border_1()
-                    .border_color(if self.search_case_sensitive {
-                        t.border_focus
-                    } else {
-                        t.border_default
-                    })
-                    .bg(if self.search_case_sensitive {
-                        t.bg_button_accent
-                    } else {
-                        t.bg_button
-                    })
-                    .hover(|s| s.bg(t.bg_button_hover))
-                    .font_family("monospace")
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(t.text_primary)
-                    .on_click(cx.listener(|this, _ev, window, cx| {
-                        this.search_case_sensitive = !this.search_case_sensitive;
-                        this.restart_search(cx);
-                        window.focus(&this.search_focus, cx);
-                    }))
-                    .child("Aa"),
-            )
-            .child(
-                div()
-                    .id("search-prev-btn")
-                    .px(px(8.0))
-                    .py(px(3.0))
-                    .rounded(px(4.0))
-                    .cursor_pointer()
-                    .border_1()
-                    .border_color(t.border_default)
-                    .bg(t.bg_button)
-                    .hover(|s| s.bg(t.bg_button_hover))
-                    .text_size(px(11.5))
-                    .text_color(t.text_primary)
-                    .on_click(cx.listener(|this, _ev, _window, cx| {
-                        this.step_search_match(false, cx);
-                    }))
-                    .child("Prev"),
-            )
-            .child(
-                div()
-                    .id("search-next-btn")
-                    .px(px(8.0))
-                    .py(px(3.0))
-                    .rounded(px(4.0))
-                    .cursor_pointer()
-                    .border_1()
-                    .border_color(t.border_default)
-                    .bg(t.bg_button)
-                    .hover(|s| s.bg(t.bg_button_hover))
-                    .text_size(px(11.5))
-                    .text_color(t.text_primary)
-                    .on_click(cx.listener(|this, _ev, _window, cx| {
-                        this.step_search_match(true, cx);
-                    }))
-                    .child("Next"),
-            )
-            .child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(status_color)
-                    .child(status_text),
-            )
-            .child(div().flex_1())
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(t.text_muted)
-                    .child("Enter: Next · Shift+Enter: Prev · Esc: Close"),
-            )
-            .child(
-                div()
-                    .id("search-close-btn")
-                    .px(px(7.0))
-                    .py(px(2.0))
-                    .rounded(px(4.0))
-                    .cursor_pointer()
-                    .bg(t.bg_button)
-                    .hover(|s| s.bg(t.bg_button_hover))
-                    .text_size(px(12.0))
-                    .text_color(t.text_secondary)
-                    .on_click(cx.listener(|this, _ev, window, cx| {
-                        this.close_active_bar(window, cx);
-                    }))
-                    .child("×"),
-            )
-    }
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .id("start-change-theme-row")
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px_3()
+                            .py_2()
+                            .rounded(px(4.0))
+                            .cursor_pointer()
+                            .bg(if active == 0 {
+                                t.bg_row_selected
+                            } else {
+                                t.bg_elevated
+                            })
+                            .hover(|s| s.bg(t.bg_row_selected))
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.start_active_index = 0;
+                                this.toggle_theme(cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(render_theme_icon(t.accent))
+                                    .child(
+                                        div()
+                                            .text_size(px(14.0))
+                                            .text_color(t.text_primary)
+                                            .child("Change Theme"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.text_secondary)
+                                    .child(t.mode.label()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("start-open-file-row")
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px_3()
+                            .py_2()
+                            .rounded(px(4.0))
+                            .cursor_pointer()
+                            .bg(if active == 1 {
+                                t.bg_row_selected
+                            } else {
+                                t.bg_elevated
+                            })
+                            .hover(|s| s.bg(t.bg_row_selected))
+                            .on_click(cx.listener(|this, _ev, window, cx| {
+                                this.start_active_index = 1;
+                                this.prompt_open_file(window, cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(render_file_icon(t.text_primary))
+                                    .child(
+                                        div()
+                                            .text_size(px(14.0))
+                                            .text_color(t.text_primary)
+                                            .child(if self.picker_pending {
+                                                "Opening File Picker…"
+                                            } else {
+                                                "Open JSONL File"
+                                            }),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .px_3()
+                            .py_1()
+                            .font_family(MONO_FONT)
+                            .text_size(px(13.0))
+                            .child(
+                                div()
+                                    .w(px(82.0))
+                                    .flex_shrink_0()
+                                    .text_color(t.text_secondary)
+                                    .child("drop"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_color(t.text_primary)
+                                    .child("<file.jsonl>"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_color(t.text_primary)
+                                    .child("to open"),
+                            ),
+                    ),
+            );
 
-    fn render_empty_state(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = self.theme;
+        if has_recents {
+            let mut list = div().w_full().flex().flex_col().gap_1();
+            for (idx, entry) in self.recent_entries.iter().enumerate() {
+                let nav_idx = 2 + idx;
+                let is_selected = active == nav_idx;
+                let path_for_click = entry.path.clone();
+                let path_color = if entry.exists {
+                    t.text_primary
+                } else {
+                    t.text_muted
+                };
+                let size_color = if entry.exists {
+                    t.text_secondary
+                } else {
+                    t.text_muted
+                };
+
+                list = list.child(
+                    div()
+                        .id(("start-recent-row", idx))
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(4.0))
+                        .cursor_pointer()
+                        .when(is_selected, |row| row.bg(t.bg_row_selected))
+                        .hover(|s| s.bg(if is_selected { t.bg_row_selected } else { t.bg_row_hover }))
+                        .on_click(cx.listener(move |this, _ev, window, cx| {
+                            this.start_active_index = nav_idx;
+                            this.open_file(path_for_click.clone(), window, cx);
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .w(px(14.0))
+                                        .flex_shrink_0()
+                                        .font_family(MONO_FONT)
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.accent)
+                                        .child(format!("{}", idx + 1)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_family(MONO_FONT)
+                                        .text_size(px(12.0))
+                                        .text_color(path_color)
+                                        .child(entry.display_path.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family(MONO_FONT)
+                                .text_size(px(12.0))
+                                .text_color(size_color)
+                                .child(entry.size_label.clone()),
+                        ),
+                );
+            }
+
+            column = column
+                .child(div().w_full().h(px(1.0)).bg(t.border_strong))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .px_2()
+                                .font_family(MONO_FONT)
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.text_secondary)
+                                .child("Recent Files"),
+                        )
+                        .child(list),
+                );
+        }
+
         div()
             .flex_1()
             .min_h_0()
@@ -1458,154 +2054,137 @@ impl SparrowJsonlApp {
             .flex_col()
             .items_center()
             .justify_center()
-            .gap_4()
-            .p_6()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap_2()
-                    .px_8()
-                    .py_6()
-                    .rounded(px(10.0))
-                    .bg(t.bg_surface)
-                    .border_1()
-                    .border_color(t.border_default)
-                    .child(
-                        div()
-                            .text_size(px(20.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(t.text_primary)
-                            .child("Sparrow JSONL Viewer"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(13.0))
-                            .text_color(t.text_secondary)
-                            .child(
-                                "Drop a .jsonl or .json file here, or press Ctrl+O / click Open File",
-                            ),
-                    )
-                    .child(
-                        div()
-                            .mt_2()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .id("empty-open-btn")
-                                    .px(px(16.0))
-                                    .py(px(8.0))
-                                    .rounded(px(6.0))
-                                    .cursor_pointer()
-                                    .bg(t.bg_button_accent)
-                                    .hover(|s| s.bg(t.bg_button_accent_hover))
-                                    .text_size(px(13.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.text_primary)
-                                    .on_click(cx.listener(|this, _ev, window, cx| {
-                                        this.prompt_open_file(window, cx);
-                                    }))
-                                    .child(if self.picker_pending {
-                                        "Opening File Picker…"
-                                    } else {
-                                        "Open File…"
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .id("empty-open-path-btn")
-                                    .px(px(14.0))
-                                    .py(px(8.0))
-                                    .rounded(px(6.0))
-                                    .cursor_pointer()
-                                    .border_1()
-                                    .border_color(t.border_default)
-                                    .bg(t.bg_button)
-                                    .hover(|s| s.bg(t.bg_button_hover))
-                                    .text_size(px(13.0))
-                                    .text_color(t.text_primary)
-                                    .on_click(cx.listener(|this, _ev, window, cx| {
-                                        this.open_path_bar(window, cx);
-                                    }))
-                                    .child("Enter Path (Ctrl+L)"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .mt_3()
-                            .flex()
-                            .items_center()
-                            .gap_4()
-                            .text_size(px(11.5))
-                            .text_color(t.text_muted)
-                            .child("Ctrl+O Open")
-                            .child("·")
-                            .child("Ctrl+F Search")
-                            .child("·")
-                            .child("Ctrl+G Jump to Line")
-                            .child("·")
-                            .child("↑/↓/←/→ Navigate")
-                            .child("·")
-                            .child("P Preview"),
-                    ),
-            )
+            .px_6()
+            .py_8()
+            .bg(t.bg_base)
+            .child(column)
     }
 
-    fn render_status_bar(&self, cx: &App) -> impl IntoElement {
+    fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
-        let left_text = if self.picker_pending {
-            "Opening system file picker…".to_string()
-        } else {
-            self.file_path
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "Ready — drop a .jsonl or .json file".to_string())
+        let doc = self.current_document(cx);
+
+        let path_text = self
+            .file_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+
+        let (size_text, indexing_badge) = match doc.as_ref() {
+            Some(d) => {
+                let prog = d.progress();
+                let sz = format_bytes(d.source().len());
+                let idx_str = if !prog.is_complete && !prog.cancelled && d.error().is_none() {
+                    Some(format!("Indexing {:.0}%…", prog.fraction() * 100.0))
+                } else {
+                    None
+                };
+                (sz, idx_str)
+            }
+            None => (String::new(), None),
         };
 
-        let right_text = if let Some(tv) = &self.tree_view {
-            let view = tv.read(cx);
-            let tree = view.tree();
-            let sel = view
-                .selected_row()
-                .map(|r| format!("Row {} / {}", format_count(r + 1), format_count(tree.visible_count())))
-                .unwrap_or_else(|| format!("{} rows", format_count(tree.visible_count())));
-            let expanded = tree.expanded_node_count();
-            if expanded > 0 {
-                format!("{sel} · {expanded} expanded · P: Preview")
-            } else {
-                format!("{sel} · Enter/→: Expand · P: Preview")
+        let (rows_text, expanded_text) = match (&self.tree_view, doc.as_ref()) {
+            (Some(tv), Some(d)) => {
+                let view = tv.read(cx);
+                let tree = view.tree();
+                let row_count = match d.detected_mode() {
+                    DetectedMode::Jsonl => d.line_count(),
+                    DetectedMode::SingleJson => tree.visible_count(),
+                };
+                let rows = if row_count == 1 {
+                    "1 row".to_string()
+                } else {
+                    format!("{} rows", format_count(row_count))
+                };
+                let expanded = format!("{} expanded", format_count(tree.expanded_node_count()));
+                (rows, expanded)
             }
-        } else {
-            "Ctrl+O to open · Ctrl+Q to quit".to_string()
+            _ => (String::new(), String::new()),
         };
+
+        let ram_text = process_rss_bytes().map(|rss| format!("{} RAM", format_bytes(rss)));
 
         div()
             .flex()
             .items_center()
             .justify_between()
-            .gap_3()
-            .px_3()
-            .py(px(4.0))
-            .bg(t.bg_toolbar)
+            .gap_4()
+            .px_4()
+            .py(px(5.0))
+            .bg(t.bg_statusline)
             .border_t_1()
-            .border_color(t.border_subtle)
-            .text_size(px(11.0))
+            .border_color(t.border_default)
+            .font_family(MONO_FONT)
+            .text_size(px(12.0))
+            // Left: full path + file size + live indexing badge
             .child(
                 div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
                     .flex_1()
                     .min_w_0()
-                    .truncate()
-                    .text_color(t.text_muted)
-                    .child(left_text),
+                    .child(
+                        div()
+                            .id("status-file-path")
+                            .truncate()
+                            .cursor_pointer()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.text_primary)
+                            .on_click(cx.listener(|this, _ev, window, cx| {
+                                this.toggle_path_bar(window, cx);
+                            }))
+                            .child(path_text),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(t.text_secondary)
+                            .child(size_text),
+                    )
+                    .when_some(indexing_badge, |left, status| {
+                        left.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(6.0))
+                                .py(px(1.0))
+                                .rounded(px(2.0))
+                                .bg(t.bg_secondary_container)
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.text_on_secondary_container)
+                                .child(status),
+                        )
+                    }),
             )
+            // Right: rows + expanded + live RAM
             .child(
                 div()
+                    .flex()
+                    .items_center()
+                    .gap_4()
                     .flex_shrink_0()
-                    .text_color(t.text_secondary)
-                    .child(right_text),
+                    .child(
+                        div()
+                            .id("status-row-count")
+                            .cursor_pointer()
+                            .text_color(t.text_secondary)
+                            .hover(|s| s.text_color(t.text_primary))
+                            .on_click(cx.listener(|this, _ev, window, cx| {
+                                this.toggle_jump_bar(window, cx);
+                            }))
+                            .child(rows_text),
+                    )
+                    .child(
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.text_primary)
+                            .child(expanded_text),
+                    )
+                    .when_some(ram_text, |right, ram| {
+                        right.child(div().text_color(t.text_secondary).child(ram))
+                    }),
             )
     }
 }
@@ -1617,8 +2196,9 @@ impl Focusable for SparrowJsonlApp {
 }
 
 impl Render for SparrowJsonlApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
+        let has_file = self.tree_view.is_some();
 
         let banner_error = self.open_error.clone().or_else(|| {
             self.current_document(cx)
@@ -1628,6 +2208,7 @@ impl Render for SparrowJsonlApp {
         div()
             .id("sparrow-jsonl-root")
             .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::handle_root_key_down))
             .size_full()
             .flex()
             .flex_col()
@@ -1647,8 +2228,8 @@ impl Render for SparrowJsonlApp {
             .on_action(cx.listener(|this, _: &OpenPath, window, cx| {
                 this.toggle_path_bar(window, cx);
             }))
-            .on_action(cx.listener(|this, _: &ToggleSearch, window, cx| {
-                this.toggle_search_bar(window, cx);
+            .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
+                this.focus_search(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleJump, window, cx| {
                 this.toggle_jump_bar(window, cx);
@@ -1656,7 +2237,9 @@ impl Render for SparrowJsonlApp {
             .on_action(cx.listener(|this, _: &CollapseAll, _window, cx| {
                 this.collapse_all(cx);
             }))
-            .child(self.render_toolbar(cx))
+            .when(has_file, |root| {
+                root.child(self.render_reader_toolbar(window, cx))
+            })
             .when_some(banner_error, |root, err| {
                 root.child(
                     div()
@@ -1664,7 +2247,7 @@ impl Render for SparrowJsonlApp {
                         .items_center()
                         .justify_between()
                         .gap_2()
-                        .px_3()
+                        .px_4()
                         .py(px(6.0))
                         .bg(t.bg_invalid_row)
                         .border_b_1()
@@ -1692,11 +2275,8 @@ impl Render for SparrowJsonlApp {
             .when(self.active_bar == ActiveBar::OpenPath, |root| {
                 root.child(self.render_open_path_bar(cx))
             })
-            .when(self.active_bar == ActiveBar::Jump, |root| {
+            .when(has_file && self.active_bar == ActiveBar::Jump, |root| {
                 root.child(self.render_jump_bar(cx))
-            })
-            .when(self.active_bar == ActiveBar::Search, |root| {
-                root.child(self.render_search_bar(cx))
             })
             .child(match &self.tree_view {
                 Some(tv) => div()
@@ -1708,18 +2288,265 @@ impl Render for SparrowJsonlApp {
                     .flex_col()
                     .child(tv.clone())
                     .into_any_element(),
-                None => self.render_empty_state(cx).into_any_element(),
+                None => self.render_start_page(cx).into_any_element(),
             })
-            .child(self.render_status_bar(cx))
+            .when(has_file, |root| root.child(self.render_status_bar(cx)))
     }
+}
+
+/// Renders the 64×64 geometric line-art JLine logo mark matching the 6 Stitch SVG paths.
+fn render_logo_mark(t: Theme) -> impl IntoElement {
+    let primary = t.logo_primary;
+    let mid = t.logo_mid;
+    let accent = t.logo_accent;
+
+    canvas(
+        |_bounds, _window, _cx| (),
+        move |bounds, (), window, _cx| {
+            let ox = bounds.origin.x;
+            let oy = bounds.origin.y;
+            let sx = f32::from(bounds.size.width) / 64.0;
+            let sy = f32::from(bounds.size.height) / 64.0;
+            let p = |x: f32, y: f32| point(ox + px(x * sx), oy + px(y * sy));
+
+            // Two vertical bars (M18 8V56, M24 8V56)
+            let mut pb_primary = PathBuilder::stroke(px(1.75));
+            pb_primary.move_to(p(18.0, 8.0));
+            pb_primary.line_to(p(18.0, 56.0));
+            pb_primary.move_to(p(24.0, 8.0));
+            pb_primary.line_to(p(24.0, 56.0));
+            if let Ok(path) = pb_primary.build() {
+                window.paint_path(path, primary);
+            }
+
+            // Two concentric right-facing semicircular D-arcs
+            // M27 8H35A12 12 0 0 1 35 32H27
+            // M27 14H35A6 6 0 0 1 35 26H27
+            let mut pb_mid = PathBuilder::stroke(px(1.75));
+            pb_mid.move_to(p(27.0, 8.0));
+            pb_mid.line_to(p(35.0, 8.0));
+            pb_mid.arc_to(
+                point(px(12.0 * sx), px(12.0 * sy)),
+                px(0.0),
+                false,
+                true,
+                p(35.0, 32.0),
+            );
+            pb_mid.line_to(p(27.0, 32.0));
+
+            pb_mid.move_to(p(27.0, 14.0));
+            pb_mid.line_to(p(35.0, 14.0));
+            pb_mid.arc_to(
+                point(px(6.0 * sx), px(6.0 * sy)),
+                px(0.0),
+                false,
+                true,
+                p(35.0, 26.0),
+            );
+            pb_mid.line_to(p(27.0, 26.0));
+            if let Ok(path) = pb_mid.build() {
+                window.paint_path(path, mid);
+            }
+
+            // Two emerald diagonal legs (M29 35L41 56, M35 35L47 56)
+            let mut pb_accent = PathBuilder::stroke(px(1.75));
+            pb_accent.move_to(p(29.0, 35.0));
+            pb_accent.line_to(p(41.0, 56.0));
+            pb_accent.move_to(p(35.0, 35.0));
+            pb_accent.line_to(p(47.0, 56.0));
+            if let Ok(path) = pb_accent.build() {
+                window.paint_path(path, accent);
+            }
+        },
+    )
+    .w(px(64.0))
+    .h(px(64.0))
+    .flex_shrink_0()
+}
+
+/// Crisp 16×16 geometric theme/palette glyph in `color`.
+fn render_theme_icon(color: Rgba) -> impl IntoElement {
+    canvas(
+        |_bounds, _window, _cx| (),
+        move |bounds, (), window, _cx| {
+            let ox = bounds.origin.x;
+            let oy = bounds.origin.y;
+            let p = |x: f32, y: f32| point(ox + px(x), oy + px(y));
+
+            // Outer ring
+            let mut ring = PathBuilder::stroke(px(1.5));
+            ring.move_to(p(8.0, 2.0));
+            ring.arc_to(point(px(6.0), px(6.0)), px(0.0), false, true, p(8.0, 14.0));
+            ring.arc_to(point(px(6.0), px(6.0)), px(0.0), false, true, p(8.0, 2.0));
+            if let Ok(path) = ring.build() {
+                window.paint_path(path, color);
+            }
+
+            // Filled right half-circle for contrast polarity cue
+            let mut half = PathBuilder::fill();
+            half.move_to(p(8.0, 2.5));
+            half.arc_to(point(px(5.5), px(5.5)), px(0.0), false, true, p(8.0, 13.5));
+            half.close();
+            if let Ok(path) = half.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .w(px(16.0))
+    .h(px(16.0))
+    .flex_shrink_0()
+}
+
+/// Crisp 16×16 document outline icon in `color`.
+fn render_file_icon(color: Rgba) -> impl IntoElement {
+    canvas(
+        |_bounds, _window, _cx| (),
+        move |bounds, (), window, _cx| {
+            let ox = bounds.origin.x;
+            let oy = bounds.origin.y;
+            let p = |x: f32, y: f32| point(ox + px(x), oy + px(y));
+
+            let mut pb = PathBuilder::stroke(px(1.4));
+            // Document body with folded top-right corner
+            pb.move_to(p(3.5, 2.0));
+            pb.line_to(p(9.5, 2.0));
+            pb.line_to(p(12.5, 5.0));
+            pb.line_to(p(12.5, 14.0));
+            pb.line_to(p(3.5, 14.0));
+            pb.close();
+
+            // Corner fold
+            pb.move_to(p(9.5, 2.0));
+            pb.line_to(p(9.5, 5.0));
+            pb.line_to(p(12.5, 5.0));
+
+            // Two text lines
+            pb.move_to(p(5.5, 8.0));
+            pb.line_to(p(10.5, 8.0));
+            pb.move_to(p(5.5, 10.75));
+            pb.line_to(p(9.0, 10.75));
+
+            if let Ok(path) = pb.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .w(px(16.0))
+    .h(px(16.0))
+    .flex_shrink_0()
+}
+
+/// Crisp 16×16 magnifier search icon in `color`.
+fn render_search_icon(color: Rgba) -> impl IntoElement {
+    canvas(
+        |_bounds, _window, _cx| (),
+        move |bounds, (), window, _cx| {
+            let ox = bounds.origin.x;
+            let oy = bounds.origin.y;
+            let p = |x: f32, y: f32| point(ox + px(x), oy + px(y));
+
+            let mut pb = PathBuilder::stroke(px(1.5));
+            pb.move_to(p(7.0, 2.5));
+            pb.arc_to(point(px(4.5), px(4.5)), px(0.0), false, true, p(7.0, 11.5));
+            pb.arc_to(point(px(4.5), px(4.5)), px(0.0), false, true, p(7.0, 2.5));
+            pb.move_to(p(10.3, 10.3));
+            pb.line_to(p(13.8, 13.8));
+
+            if let Ok(path) = pb.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .w(px(16.0))
+    .h(px(16.0))
+    .flex_shrink_0()
+}
+
+/// Crisp 16×16 unfold-less / collapse-all icon in `color`.
+fn render_collapse_icon(color: Rgba) -> impl IntoElement {
+    canvas(
+        |_bounds, _window, _cx| (),
+        move |bounds, (), window, _cx| {
+            let ox = bounds.origin.x;
+            let oy = bounds.origin.y;
+            let p = |x: f32, y: f32| point(ox + px(x), oy + px(y));
+
+            let mut pb = PathBuilder::stroke(px(1.5));
+            pb.move_to(p(4.5, 3.5));
+            pb.line_to(p(8.0, 6.75));
+            pb.line_to(p(11.5, 3.5));
+
+            pb.move_to(p(4.5, 12.5));
+            pb.line_to(p(8.0, 9.25));
+            pb.line_to(p(11.5, 12.5));
+
+            if let Ok(path) = pb.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .w(px(16.0))
+    .h(px(16.0))
+    .flex_shrink_0()
+}
+
+/// Crisp 14×14 upward chevron icon for Previous match.
+fn render_chevron_up_icon(color: Rgba) -> impl IntoElement {
+    canvas(
+        |_bounds, _window, _cx| (),
+        move |bounds, (), window, _cx| {
+            let ox = bounds.origin.x;
+            let oy = bounds.origin.y;
+            let p = |x: f32, y: f32| point(ox + px(x), oy + px(y));
+
+            let mut pb = PathBuilder::stroke(px(1.5));
+            pb.move_to(p(3.5, 8.75));
+            pb.line_to(p(7.0, 5.25));
+            pb.line_to(p(10.5, 8.75));
+
+            if let Ok(path) = pb.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .w(px(14.0))
+    .h(px(14.0))
+    .flex_shrink_0()
+}
+
+/// Crisp 14×14 downward chevron icon for Next match.
+fn render_chevron_down_icon(color: Rgba) -> impl IntoElement {
+    canvas(
+        |_bounds, _window, _cx| (),
+        move |bounds, (), window, _cx| {
+            let ox = bounds.origin.x;
+            let oy = bounds.origin.y;
+            let p = |x: f32, y: f32| point(ox + px(x), oy + px(y));
+
+            let mut pb = PathBuilder::stroke(px(1.5));
+            pb.move_to(p(3.5, 5.25));
+            pb.line_to(p(7.0, 8.75));
+            pb.line_to(p(10.5, 5.25));
+
+            if let Ok(path) = pb.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .w(px(14.0))
+    .h(px(14.0))
+    .flex_shrink_0()
 }
 
 fn main() {
     let initial_path = std::env::args_os().nth(1).map(PathBuf::from);
+    let persisted = PersistedState::load();
 
     gpui_platform::application()
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx: &mut App| {
+            cx.set_global(ThemeGlobal(persisted.theme));
+
             cx.on_action(|_: &Quit, cx| cx.quit());
             cx.bind_keys([
                 KeyBinding::new("ctrl-q", Quit, None),
@@ -1728,8 +2555,8 @@ fn main() {
                 KeyBinding::new("cmd-o", OpenFile, None),
                 KeyBinding::new("ctrl-l", OpenPath, None),
                 KeyBinding::new("cmd-l", OpenPath, None),
-                KeyBinding::new("ctrl-f", ToggleSearch, None),
-                KeyBinding::new("cmd-f", ToggleSearch, None),
+                KeyBinding::new("ctrl-f", FocusSearch, None),
+                KeyBinding::new("cmd-f", FocusSearch, None),
                 KeyBinding::new("ctrl-g", ToggleJump, None),
                 KeyBinding::new("cmd-g", ToggleJump, None),
                 KeyBinding::new("ctrl-shift-c", CollapseAll, None),
@@ -1741,13 +2568,13 @@ fn main() {
                 WindowOptions {
                     window_bounds: Some(bounds),
                     titlebar: Some(TitlebarOptions {
-                        title: Some(SharedString::from("Sparrow JSONL")),
+                        title: Some(SharedString::from("JSONL Reader")),
                         ..Default::default()
                     }),
                     window_min_size: Some(size(px(640.0), px(420.0))),
                     ..Default::default()
                 },
-                |window, cx| cx.new(|cx| SparrowJsonlApp::new(initial_path, window, cx)),
+                |window, cx| cx.new(|cx| SparrowJsonlApp::new(initial_path, persisted, window, cx)),
             )
             .detach_and_log_err(cx);
 
@@ -1906,5 +2733,68 @@ mod tests {
             parse_input_path("file:///C:/Users/test/my%20log.jsonl"),
             Some(PathBuf::from("C:/Users/test/my log.jsonl"))
         );
+    }
+
+    #[test]
+    fn persisted_state_round_trip_and_fallbacks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("sparrow").join("jsonl_reader.json");
+
+        // Missing file falls back cleanly to Light + empty recents.
+        assert_eq!(PersistedState::load_from(&path), PersistedState::default());
+
+        let state = PersistedState {
+            theme: ThemeMode::Dark,
+            recent_files: vec![
+                PathBuf::from("/data/orders.jsonl"),
+                PathBuf::from("/data/events.jsonl"),
+            ],
+        };
+        state.save_to(&path).expect("save persisted state");
+
+        let loaded = PersistedState::load_from(&path);
+        assert_eq!(loaded, state);
+
+        // Corrupt JSON falls back cleanly without panicking.
+        fs::write(&path, "{ not valid json").expect("write corrupt json");
+        assert_eq!(PersistedState::load_from(&path), PersistedState::default());
+    }
+
+    #[test]
+    fn record_recent_file_deduplicates_and_caps_at_max() {
+        let mut state = PersistedState::default();
+        for i in 0..10 {
+            state.record_recent_file(PathBuf::from(format!("/tmp/file_{i}.jsonl")));
+        }
+
+        assert_eq!(state.recent_files.len(), MAX_RECENT_FILES);
+        assert_eq!(state.recent_files[0], PathBuf::from("/tmp/file_9.jsonl"));
+        assert_eq!(
+            state.recent_files[MAX_RECENT_FILES - 1],
+            PathBuf::from("/tmp/file_2.jsonl")
+        );
+
+        // Re-recording an existing entry moves it to front without duplicating.
+        state.record_recent_file(PathBuf::from("/tmp/file_5.jsonl"));
+        assert_eq!(state.recent_files.len(), MAX_RECENT_FILES);
+        assert_eq!(state.recent_files[0], PathBuf::from("/tmp/file_5.jsonl"));
+        assert_eq!(state.recent_files[1], PathBuf::from("/tmp/file_9.jsonl"));
+        assert_eq!(
+            state
+                .recent_files
+                .iter()
+                .filter(|p| *p == &PathBuf::from("/tmp/file_5.jsonl"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn step_start_index_wraps_in_both_directions() {
+        assert_eq!(step_start_index(0, 1, 4), 1);
+        assert_eq!(step_start_index(3, 1, 4), 0);
+        assert_eq!(step_start_index(0, -1, 4), 3);
+        assert_eq!(step_start_index(2, -1, 4), 1);
+        assert_eq!(step_start_index(0, 1, 0), 0);
     }
 }
